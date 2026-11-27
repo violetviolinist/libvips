@@ -59,6 +59,9 @@
 #ifdef HAVE_UNISTD_H
 #include <unistd.h>
 #endif /*HAVE_UNISTD_H*/
+#ifdef HAVE_IO_H
+#include <io.h>
+#endif /*HAVE_IO_H*/
 #include <string.h>
 #include <errno.h>
 #include <sys/types.h>
@@ -66,11 +69,6 @@
 #include <fcntl.h>
 
 #include <vips/vips.h>
-
-#ifdef G_OS_WIN32
-#include <io.h>
-#endif /*G_OS_WIN32*/
-
 #include <vips/debug.h>
 #include <vips/internal.h>
 
@@ -543,9 +541,10 @@ vips_source_new_from_target(VipsTarget *target)
 		source = vips_source_new_from_descriptor(connection->descriptor);
 	else if (target->memory) {
 		VipsBlob *blob;
-
 		g_object_get(target, "blob", &blob, NULL);
+
 		source = vips_source_new_from_blob(blob);
+
 		vips_area_unref(VIPS_AREA(blob));
 	}
 	else {
@@ -954,6 +953,12 @@ vips_source_read_to_memory(VipsSource *source)
 	g_assert(!source->header_bytes);
 	g_assert(source->length >= 0);
 
+	if (G_UNLIKELY(source->length > UINT_MAX)) {
+		vips_error(vips_connection_nick(VIPS_CONNECTION(source)),
+			"%s", _("length overflow"));
+		return -1;
+	}
+
 	if (vips_source_rewind(source))
 		return -1;
 
@@ -961,7 +966,7 @@ vips_source_read_to_memory(VipsSource *source)
 	 * directly to it.
 	 */
 	byte_array = g_byte_array_new();
-	g_byte_array_set_size(byte_array, source->length);
+	g_byte_array_set_size(byte_array, (guint) source->length);
 
 	read_position = 0;
 	q = byte_array->data;
@@ -969,7 +974,7 @@ vips_source_read_to_memory(VipsSource *source)
 		gint64 bytes_read;
 
 		bytes_read = vips_source_read(source, q,
-			VIPS_MAX(4096, source->length - read_position));
+			VIPS_MIN(4096, source->length - read_position));
 		if (bytes_read == -1) {
 			VIPS_FREEF(g_byte_array_unref, byte_array);
 			return -1;
@@ -1332,6 +1337,10 @@ vips_source_length(VipsSource *source)
  * read is returned -- it may be less than @length if the file is shorter than
  * @length. A negative number indicates a read error.
  *
+ * Do not use it if @length is greater than `UINT_MAX`.
+ * [struct@GLib.ByteArray] stores the length of its data in `guint`, which
+ * may be shorter than `size_t`.
+ *
  * Returns: number of bytes read, or -1 on error.
  */
 gint64
@@ -1343,13 +1352,14 @@ vips_source_sniff_at_most(VipsSource *source,
 
 	VIPS_DEBUG_MSG("vips_source_sniff_at_most: %zd bytes\n", length);
 
+	g_assert(length <= UINT_MAX);
 	SANITY(source);
 
 	if (vips_source_test_features(source) ||
 		vips_source_rewind(source))
 		return -1;
 
-	g_byte_array_set_size(source->sniff, length);
+	g_byte_array_set_size(source->sniff, (guint) length);
 
 	read_position = 0;
 	q = source->sniff->data;

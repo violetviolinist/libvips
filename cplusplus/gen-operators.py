@@ -37,6 +37,7 @@ gtype_to_cpp = {
     GValue.gint_type: 'int',
     GValue.gdouble_type: 'double',
     GValue.gstr_type: 'const char *',
+    GValue.gpointer_type: 'void *',
     GValue.refstr_type: 'char *',
     GValue.image_type: 'VImage',
     GValue.source_type: 'VSource',
@@ -60,6 +61,7 @@ _DEPRECATED = 64
 _MODIFY = 128
 
 # for VipsOperationFlags
+_OPERATION_NOCACHE = 4
 _OPERATION_DEPRECATED = 8
 
 
@@ -89,20 +91,30 @@ def cppize(name):
 def generate_operation(operation_name, declaration_only=False, indent=''):
     intro = Introspect.get(operation_name)
 
-    required_output = [name
-        for name in intro.required_output if name != intro.member_x]
+    required_output = [name for name in intro.required_output if
+                       name != intro.member_x]
 
     # We are only interested in non-deprecated arguments
-    optional_input = [name
-        for name in intro.optional_input if intro.details[name]['flags'] & _DEPRECATED == 0]
+    optional_input = [name for name in intro.optional_input if
+                      intro.details[name]['flags'] & _DEPRECATED == 0]
+
+    # Drop "revalidate" flag from operations marked "nocache"
+    optional_input = [name for name in optional_input if
+                      name != 'revalidate' or (intro.flags & _OPERATION_NOCACHE) == 0]
 
     has_output = len(required_output) >= 1
 
     # Add a C++ style comment block with some additional markings (@param,
     # @return)
     if declaration_only:
+        description = intro.description.capitalize()
+        # hide library-specific implementation details
+        description = (description
+                       .replace('imagemagick7', 'imagemagick')
+                       .replace(' (pdfium)', '')
+                       .replace(' (poppler)', ''))
         result = f'\n{indent}/**'
-        result += f'\n{indent} * {intro.description.capitalize()}.'
+        result += f'\n{indent} * {description}.'
 
         if len(optional_input) > 0:
             result += f'\n{indent} *'

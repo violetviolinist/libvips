@@ -139,7 +139,7 @@ typedef struct _VipsForeignLoadHeif {
 	 */
 	gboolean autorotate;
 
-	/* remove all denial of service limits.
+	/* Remove all denial of service limits.
 	 */
 	gboolean unlimited;
 
@@ -272,10 +272,8 @@ vips__heif_image_print(struct heif_image *img)
 		"heif_channel_interleaved"
 	};
 
-	int i;
-
 	printf("vips__heif_image_print:\n");
-	for (i = 0; i < VIPS_NUMBER(channel); i++) {
+	for (int i = 0; i < VIPS_NUMBER(channel); i++) {
 		if (!heif_image_has_channel(img, channel[i]))
 			continue;
 
@@ -356,9 +354,14 @@ vips_foreign_load_heif_build(VipsObject *object)
 		heif_context_set_maximum_image_size_limit(heif->ctx,
 			heif->unlimited ? USHRT_MAX : 0x4000);
 #ifdef HAVE_HEIF_MAX_TOTAL_MEMORY
-		if (!heif->unlimited)
-			heif_context_get_security_limits(heif->ctx)
-				->max_total_memory = 2UL * 1024 * 1024 * 1024;
+		if (!heif->unlimited) {
+			heif_security_limits *limits =
+				heif_context_get_security_limits(heif->ctx);
+
+			limits->max_total_memory = 2ULL * 1024 * 1024 * 1024;
+			limits->max_memory_block_size = 1024 * 1024 * 1024;
+			limits->max_items = 1000;
+		}
 #endif /* HAVE_HEIF_MAX_TOTAL_MEMORY */
 #ifdef HAVE_HEIF_GET_DISABLED_SECURITY_LIMITS
 		if (heif->unlimited)
@@ -386,6 +389,8 @@ static const char *heif_magic[] = {
 	"ftyphevm", /* Multiview sequence */
 	"ftyphevs", /* Scalable sequence */
 	"ftypmif1", /* Nokia alpha_ image */
+	"ftypmif2", /* mif1 plus rref and iscl boxes */
+	"ftypmif3", /* Low-overhead mini box */
 	"ftypmsf1", /* Nokia animation image */
 	"ftypavif"	/* AV1 image format */
 };
@@ -408,15 +413,13 @@ vips_foreign_load_heif_is_a(const char *buf, int len)
 			VIPS_LSHIFT_INT(p[2], 8) |
 			VIPS_LSHIFT_INT(p[3], 0);
 
-		int i;
-
 		/* chunk_len can be pretty big for eg. animated AVIF.
 		 */
 		if (chunk_len > 2048 ||
 			chunk_len % 4 != 0)
 			return 0;
 
-		for (i = 0; i < VIPS_NUMBER(heif_magic); i++)
+		for (int i = 0; i < VIPS_NUMBER(heif_magic); i++)
 			if (strncmp(buf + 4, heif_magic[i], 8) == 0)
 				return 1;
 	}
@@ -551,13 +554,39 @@ vips_foreign_load_heif_set_page(VipsForeignLoadHeif *heif,
 	return 0;
 }
 
+static gboolean
+vips_foreign_load_heif_get_cicp(VipsForeignLoadHeif *heif,
+	int *colour_primaries, int *transfer_characteristics,
+	int *matrix_coefficients, int *full_range_flag)
+{
+	struct heif_error error;
+	struct heif_color_profile_nclx *nclx = NULL;
+
+	error = heif_image_handle_get_nclx_color_profile(heif->handle, &nclx);
+	if (error.code == 0 && nclx) {
+		*colour_primaries = nclx->color_primaries;
+		*transfer_characteristics = nclx->transfer_characteristics;
+		*matrix_coefficients = nclx->matrix_coefficients;
+		*full_range_flag = nclx->full_range_flag;
+
+		heif_nclx_color_profile_free(nclx);
+
+		return TRUE;
+	}
+
+	if (nclx)
+		heif_nclx_color_profile_free(nclx);
+
+	return FALSE;
+}
+
 static int
 vips_foreign_load_heif_set_header(VipsForeignLoadHeif *heif, VipsImage *out)
 {
+	VipsObjectClass *class = VIPS_OBJECT_GET_CLASS(heif);
 	VipsForeignLoad *load = (VipsForeignLoad *) heif;
 
 	int bands;
-	int i;
 	/* Surely, 16 metadata items will be enough for anyone.
 	 */
 	heif_item_id id[16];
@@ -574,14 +603,6 @@ vips_foreign_load_heif_set_header(VipsForeignLoadHeif *heif, VipsImage *out)
 	if (vips_foreign_load_heif_set_page(heif, heif->page, FALSE))
 		return -1;
 
-	/* Verify dimensions
-	 */
-	if (heif->page_width < 1 ||
-		heif->page_height < 1) {
-		vips_error("heifload", "%s", _("bad dimensions"));
-		return -1;
-	}
-
 	heif->has_alpha = heif_image_handle_has_alpha_channel(heif->handle);
 #ifdef DEBUG
 	printf("heif_image_handle_has_alpha_channel() = %d\n", heif->has_alpha);
@@ -597,7 +618,7 @@ vips_foreign_load_heif_set_header(VipsForeignLoadHeif *heif, VipsImage *out)
 	 */
 	n_metadata = heif_image_handle_get_list_of_metadata_block_IDs(
 		heif->handle, NULL, id, VIPS_NUMBER(id));
-	for (i = 0; i < n_metadata; i++) {
+	for (int i = 0; i < n_metadata; i++) {
 		size_t length =
 			heif_image_handle_get_metadata_size(heif->handle, id[i]);
 		const char *type =
@@ -614,6 +635,11 @@ vips_foreign_load_heif_set_header(VipsForeignLoadHeif *heif, VipsImage *out)
 
 		if (!length)
 			continue;
+		if (!heif->unlimited &&
+			length > 64 * 1024 * 1024) {
+			vips_error(class->nickname, "%s", _("metadata block too large"));
+			return -1;
+		}
 		if (!(data = VIPS_ARRAY(NULL, length, unsigned char)))
 			return -1;
 		error = heif_image_handle_get_metadata(heif->handle, id[i], data);
@@ -660,6 +686,8 @@ vips_foreign_load_heif_set_header(VipsForeignLoadHeif *heif, VipsImage *out)
 	 */
 	vips_autorot_remove_angle(out);
 
+	/* If both NCLX and ICC are present, ICC is returned.
+	 */
 	enum heif_color_profile_type profile_type =
 		heif_image_handle_get_color_profile_type(heif->handle);
 
@@ -716,9 +744,51 @@ vips_foreign_load_heif_set_header(VipsForeignLoadHeif *heif, VipsImage *out)
 		vips_image_set_blob(out, VIPS_META_ICC_NAME,
 			(VipsCallbackFn) vips_area_free_cb, data, length);
 	}
-	else if (profile_type == heif_color_profile_type_nclx) {
-		g_info("heifload: ignoring nclx profile");
+
+	int colour_primaries;
+	int transfer_characteristics;
+	int matrix_coefficients;
+	int full_range_flag;
+
+	/* Always try to fetch the NCLX profile, even when ICC is present.
+	 * CICP takes priority over ICC for colour interpretation.
+	 */
+	if (vips_foreign_load_heif_get_cicp(heif,
+			&colour_primaries, &transfer_characteristics,
+			&matrix_coefficients, &full_range_flag)) {
+#ifdef DEBUG
+		printf("\tnclx->color_primaries: %d\n", colour_primaries);
+		printf("\tnclx->transfer_characteristics: %d\n",
+			transfer_characteristics);
+		printf("\tnclx->matrix_coefficients: %d\n",
+			matrix_coefficients);
+		printf("\tnclx->full_range_flag: %d\n", full_range_flag);
+#endif
+
+		g_info("heifload: setting CICP from nclx");
+
+		vips_image_set_int(out, VIPS_META_CICP_COLOUR_PRIMARIES,
+			colour_primaries);
+		vips_image_set_int(out, VIPS_META_CICP_TRANSFER_CHARACTERISTICS,
+			transfer_characteristics);
+		vips_image_set_int(out, VIPS_META_CICP_MATRIX_COEFFICIENTS,
+			matrix_coefficients);
+		vips_image_set_int(out, VIPS_META_CICP_FULL_RANGE_FLAG,
+			full_range_flag);
 	}
+
+#ifdef HAVE_HEIF_CONTENT_LIGHT_LEVEL
+	struct heif_content_light_level clli;
+
+	if (heif_image_handle_get_content_light_level(heif->handle, &clli)) {
+		g_info("heifload: setting CLLI from content light level");
+
+		vips_image_set_int(out, VIPS_META_CLLI_MAX_CONTENT_LIGHT_LEVEL,
+			clli.max_content_light_level);
+		vips_image_set_int(out, VIPS_META_CLLI_MAX_FRAME_AVERAGE_LIGHT_LEVEL,
+			clli.max_pic_average_light_level);
+	}
+#endif
 
 	vips_image_set_int(out, "heif-primary", heif->primary_page);
 	vips_image_set_int(out, VIPS_META_N_PAGES, heif->n_top);
@@ -742,8 +812,7 @@ vips_foreign_load_heif_set_header(VipsForeignLoadHeif *heif, VipsImage *out)
 	}
 
 	vips_image_set_string(out, "heif-compression",
-		vips_enum_nick(VIPS_TYPE_FOREIGN_HEIF_COMPRESSION,
-			compression));
+		vips_enum_nick(VIPS_TYPE_FOREIGN_HEIF_COMPRESSION, compression));
 
 	vips_image_set_int(out, VIPS_META_BITS_PER_SAMPLE, heif->bits_per_pixel);
 
@@ -784,7 +853,6 @@ vips_foreign_load_heif_header(VipsForeignLoad *load)
 
 	struct heif_error error;
 	heif_item_id primary_id;
-	int i;
 
 #ifdef DEBUG
 	printf("vips_foreign_load_heif_header:\n");
@@ -802,7 +870,7 @@ vips_foreign_load_heif_header(VipsForeignLoad *load)
 		vips__heif_error(&error);
 		return -1;
 	}
-	for (i = 0; i < heif->n_top; i++)
+	for (int i = 0; i < heif->n_top; i++)
 		if (heif->id[i] == primary_id)
 			heif->primary_page = i;
 
@@ -823,11 +891,10 @@ vips_foreign_load_heif_header(VipsForeignLoad *load)
 	}
 
 #ifdef DEBUG
-	for (i = heif->page; i < heif->page + heif->n; i++) {
+	for (int i = heif->page; i < heif->page + heif->n; i++) {
 		heif_item_id thumb_ids[1];
 		int n_items;
 		int n_thumbs;
-		int j;
 
 		if (vips_foreign_load_heif_set_page(heif, i, FALSE))
 			return -1;
@@ -840,7 +907,7 @@ vips_foreign_load_heif_header(VipsForeignLoad *load)
 		printf("n_thumbs = %d\n", n_thumbs);
 		printf("n_items = %d\n", n_items);
 
-		for (j = 0; j < n_items; j++) {
+		for (int j = 0; j < n_items; j++) {
 			struct heif_image_handle *thumb_handle;
 
 			error = heif_image_handle_get_thumbnail(heif->handle,
@@ -874,7 +941,7 @@ vips_foreign_load_heif_header(VipsForeignLoad *load)
 		return -1;
 	}
 
-	for (i = heif->page + 1; i < heif->page + heif->n; i++) {
+	for (int i = heif->page + 1; i < heif->page + heif->n; i++) {
 		if (vips_foreign_load_heif_set_page(heif, i, heif->thumbnail))
 			return -1;
 		if (heif_image_handle_get_width(heif->handle) != heif->page_width ||
@@ -887,13 +954,30 @@ vips_foreign_load_heif_header(VipsForeignLoad *load)
 		}
 	}
 
+	/* Verify dimensions
+	 */
+	if (heif->page_width <= 0 ||
+		heif->page_width > VIPS_MAX_COORD ||
+		heif->page_height <= 0 ||
+		heif->page_height > VIPS_MAX_COORD) {
+		vips_error("heifload", "%s", _("bad dimensions"));
+		return -1;
+	}
+
+	gint64 final_height = (gint64) heif->page_height * heif->n;
+    if (final_height <= 0 ||
+		final_height >= VIPS_MAX_COORD) {
+        vips_error(class->nickname, "%s", _("image too large"));
+        return -1;
+    }
+
 #ifdef DEBUG
 	printf("page_width = %d\n", heif->page_width);
 	printf("page_height = %d\n", heif->page_height);
 	printf("bits_per_pixel = %d\n", heif->bits_per_pixel);
 
 	printf("n_top = %d\n", heif->n_top);
-	for (i = 0; i < heif->n_top; i++) {
+	for (int i = 0; i < heif->n_top; i++) {
 		printf("  id[%d] = %d\n", i, heif->id[i]);
 		if (vips_foreign_load_heif_set_page(heif, i, FALSE))
 			return -1;
@@ -985,8 +1069,7 @@ vips_foreign_load_heif_generate(VipsRegion *out_region,
 
 		if (!(heif->data = heif_image_get_plane_readonly(heif->img,
 				  heif_channel_interleaved, &heif->stride))) {
-			vips_error(class->nickname,
-				"%s", _("unable to get image data"));
+			vips_error(class->nickname, "%s", _("unable to get image data"));
 			return -1;
 		}
 	}
@@ -1001,11 +1084,10 @@ vips_foreign_load_heif_generate(VipsRegion *out_region,
 		int shift = 16 - heif->bits_per_pixel;
 		int ne = VIPS_REGION_N_ELEMENTS(out_region);
 
-		int i;
 		VipsPel *p;
 
 		p = VIPS_REGION_ADDR(out_region, 0, r->top);
-		for (i = 0; i < ne; i++) {
+		for (int i = 0; i < ne; i++) {
 			/* We've asked for big endian, we must write native.
 			 */
 			guint16 v = ((p[0] << 8) | p[1]) << shift;
@@ -1062,6 +1144,7 @@ vips_foreign_load_heif_class_init(VipsForeignLoadHeifClass *class)
 {
 	GObjectClass *gobject_class = G_OBJECT_CLASS(class);
 	VipsObjectClass *object_class = (VipsObjectClass *) class;
+	VipsForeignClass *foreign_class = (VipsForeignClass *) class;
 	VipsForeignLoadClass *load_class = (VipsForeignLoadClass *) class;
 
 	vips__heif_init();
@@ -1073,6 +1156,15 @@ vips_foreign_load_heif_class_init(VipsForeignLoadHeifClass *class)
 	object_class->nickname = "heifload_base";
 	object_class->description = _("load a HEIF image");
 	object_class->build = vips_foreign_load_heif_build;
+
+	/* Our is_a() is a cheap ISOBMFF brand check, so high priority.
+	 */
+	foreign_class->priority = 150;
+
+#if !LIBHEIF_HAVE_VERSION(1, 23, 2)
+	VipsOperationClass *operation_class = VIPS_OPERATION_CLASS(class);
+	operation_class->flags |= VIPS_OPERATION_UNTRUSTED;
+#endif
 
 	load_class->get_flags = vips_foreign_load_heif_get_flags;
 	load_class->header = vips_foreign_load_heif_header;
@@ -1193,6 +1285,7 @@ static void
 vips_foreign_load_heif_init(VipsForeignLoadHeif *heif)
 {
 	heif->n = 1;
+	heif->unlimited = vips_unlimited_get();
 
 	heif->reader = VIPS_ARRAY(NULL, 1, struct heif_reader);
 
@@ -1281,7 +1374,7 @@ typedef struct _VipsForeignLoadHeifBuffer {
 
 	/* Load from a buffer.
 	 */
-	VipsArea *buf;
+	VipsBlob *blob;
 
 } VipsForeignLoadHeifBuffer;
 
@@ -1294,13 +1387,10 @@ static int
 vips_foreign_load_heif_buffer_build(VipsObject *object)
 {
 	VipsForeignLoadHeif *heif = (VipsForeignLoadHeif *) object;
-	VipsForeignLoadHeifBuffer *buffer =
-		(VipsForeignLoadHeifBuffer *) object;
+	VipsForeignLoadHeifBuffer *buffer = (VipsForeignLoadHeifBuffer *) object;
 
-	if (buffer->buf &&
-		!(heif->source = vips_source_new_from_memory(
-			VIPS_AREA(buffer->buf)->data,
-			VIPS_AREA(buffer->buf)->length)))
+	if (buffer->blob &&
+		!(heif->source = vips_source_new_from_blob(buffer->blob)))
 		return -1;
 
 	return VIPS_OBJECT_CLASS(vips_foreign_load_heif_buffer_parent_class)
@@ -1333,7 +1423,7 @@ vips_foreign_load_heif_buffer_class_init(
 		_("Buffer"),
 		_("Buffer to load from"),
 		VIPS_ARGUMENT_REQUIRED_INPUT,
-		G_STRUCT_OFFSET(VipsForeignLoadHeifBuffer, buf),
+		G_STRUCT_OFFSET(VipsForeignLoadHeifBuffer, blob),
 		VIPS_TYPE_BLOB);
 }
 

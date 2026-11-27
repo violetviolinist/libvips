@@ -2,13 +2,33 @@
 
 option('deprecated',
   type: 'boolean',
-  value: true,
+  value: false,
   description: 'Build deprecated components')
 
 option('examples',
   type: 'boolean',
   value: true,
   description: 'Build example programs')
+
+option('man',
+  type: 'boolean',
+  value: true,
+  description: 'Build man pages')
+
+option('po',
+  type: 'boolean',
+  value: true,
+  description: 'Build gettext po files')
+
+option('tests',
+  type: 'boolean',
+  value: true,
+  description: 'Build tests')
+
+option('tools',
+  type: 'boolean',
+  value: true,
+  description: 'Build tools')
 
 option('cplusplus',
   type: 'boolean',
@@ -91,6 +111,11 @@ option('jpeg',
   type: 'feature',
   value: 'auto',
   description: 'Build with jpeg')
+
+option('uhdr',
+  type: 'feature',
+  value: 'auto',
+  description: 'Build with libuhdr')
 
 option('jpeg-xl',
   type: 'feature',
@@ -203,6 +228,11 @@ option('quantizr',
   value: 'auto',
   description: 'Build with quantizr')
 
+option('raw',
+  type: 'feature',
+  value: 'auto',
+  description: 'Build with libraw')
+
 option('rsvg',
   type: 'feature',
   value: 'auto',
@@ -241,6 +271,11 @@ option('ppm',
   value: true,
   description: 'Build with ppm')
 
+option('qoi',
+  type: 'boolean',
+  value: true,
+  description: 'Build with qoi')
+
 option('analyze',
   type: 'boolean',
   value: true,
@@ -253,12 +288,17 @@ option('radiance',
 
 # fuzzing options
 
+option('fuzz',
+  type: 'boolean',
+  value: false,
+  description: 'Build fuzz targets')
+
 option('fuzzing_engine',
-    type: 'combo',
-    choices : ['none', 'libfuzzer', 'oss-fuzz'],
-    value: 'none',
-    description: 'Select the fuzzing engine')
+  type: 'combo',
+  choices: ['none', 'libfuzzer', 'oss-fuzz'],
+  value: 'none',
+  description: 'Select the fuzzing engine')
 
 option('fuzzer_ldflags',
-    type: 'string',
-    description: 'Extra LDFLAGS used during linking of fuzzing binaries')
+  type: 'string',
+  description: 'Extra LDFLAGS used during linking of fuzzing binaries')

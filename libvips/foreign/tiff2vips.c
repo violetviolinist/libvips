@@ -436,8 +436,10 @@ half_2_float(gushort h)
 	switch (exp) {
 	case 16:
 		return INFINITY * sign;
+
 	case -15:
 		return sign / (float) (1 << 14) * (prec / 1024.0F);
+
 	default:
 		return exp > 0
 			? sign * (float) (1 << exp) * (1.0F + prec / 1024.0F)
@@ -609,19 +611,33 @@ rtiff_minimise_cb(VipsImage *image, Rtiff *rtiff)
 }
 
 static int
-rtiff_handler_error(TIFF *tiff, void* user_data,
+rtiff_handler_error(TIFF *tiff, void *user_data,
 	const char *module, const char *fmt, va_list ap)
 {
+	if (user_data) {
+		Rtiff *rtiff = (Rtiff *) user_data;
+		if (rtiff->fail_on >= VIPS_FAIL_ON_ERROR) {
+			rtiff->failed = TRUE;
+		}
+		else if (fmt) {
+			/* Inspect message for always-fatal errors.
+			 */
+			if (strncmp(fmt, "Cumulated memory", 16) == 0) {
+				rtiff->failed = TRUE;
+			}
+		}
+	}
+
 	vips_verror("tiff2vips", fmt, ap);
 	return 1;
 }
 
 static int
-rtiff_handler_warning(TIFF *tiff, void* user_data,
+rtiff_handler_warning(TIFF *tiff, void *user_data,
 	const char *module, const char *fmt, va_list ap)
 {
 	if (user_data) {
-		Rtiff *rtiff = (Rtiff*) user_data;
+		Rtiff *rtiff = (Rtiff *) user_data;
 		if (rtiff->fail_on >= VIPS_FAIL_ON_WARNING) {
 			rtiff->failed = TRUE;
 		}
@@ -965,18 +981,6 @@ rtiff_guess_format(Rtiff *rtiff)
 			return VIPS_FORMAT_UINT;
 		if (sample_format == SAMPLEFORMAT_IEEEFP)
 			return VIPS_FORMAT_FLOAT;
-		break;
-
-	case 64:
-		if (sample_format == SAMPLEFORMAT_IEEEFP)
-			return VIPS_FORMAT_DOUBLE;
-		if (sample_format == SAMPLEFORMAT_COMPLEXIEEEFP)
-			return VIPS_FORMAT_COMPLEX;
-		break;
-
-	case 128:
-		if (sample_format == SAMPLEFORMAT_COMPLEXIEEEFP)
-			return VIPS_FORMAT_DPCOMPLEX;
 		break;
 
 	default:
@@ -1393,10 +1397,6 @@ rtiff_greyscale_line(Rtiff *rtiff,
 		}
 		break;
 
-	case VIPS_FORMAT_DOUBLE:
-		GREY_LOOP(double, 1.0);
-		break;
-
 	default:
 		g_assert_not_reached();
 	}
@@ -1422,11 +1422,6 @@ rtiff_parse_greyscale(Rtiff *rtiff, VipsImage *out)
 		out->Type = VIPS_INTERPRETATION_GREY16;
 	else
 		out->Type = VIPS_INTERPRETATION_B_W;
-
-	/* rtiff_greyscale_line() doesn't do complex.
-	 */
-	if (vips_check_noncomplex("tiff2vips", out))
-		return -1;
 
 	rtiff->sfn = rtiff_greyscale_line;
 
@@ -1583,19 +1578,30 @@ rtiff_parse_palette(Rtiff *rtiff, VipsImage *out)
 	if (!(read = VIPS_NEW(out, PaletteRead)) ||
 		!(read->red8 = VIPS_ARRAY(out, len, VipsPel)) ||
 		!(read->green8 = VIPS_ARRAY(out, len, VipsPel)) ||
-		!(read->blue8 = VIPS_ARRAY(out, len, VipsPel)))
+		!(read->blue8 = VIPS_ARRAY(out, len, VipsPel)) ||
+		!(read->red16 = VIPS_ARRAY(out, len, guint16)) ||
+		!(read->green16 = VIPS_ARRAY(out, len, guint16)) ||
+		!(read->blue16 = VIPS_ARRAY(out, len, guint16)))
 		return -1;
 
-	/* Get maps, convert to 8-bit data.
+	/* We have to copy the maps or we'll lose them on the next libtiff dir
+	 * change.
 	 */
+	guint16 *red16;
+	guint16 *green16;
+	guint16 *blue16;
 	if (!TIFFGetField(rtiff->tiff,
-			TIFFTAG_COLORMAP,
-			&read->red16, &read->green16, &read->blue16)) {
+			TIFFTAG_COLORMAP, &red16, &green16, &blue16)) {
 		vips_error("tiff2vips", "%s", _("bad colormap"));
 		return -1;
 	}
+	memcpy(read->red16, red16, 2 * len);
+	memcpy(read->green16, green16, 2 * len);
+	memcpy(read->blue16, blue16, 2 * len);
 
-	/* Old-style colourmaps were 8-bit. If all the top bytes are zero,
+	/* Convert to 8 bit.
+	 *
+	 * Old-style colourmaps were 8-bit. If all the top bytes are zero,
 	 * assume we have one of these.
 	 *
 	 * See: https://github.com/libvips/libvips/issues/220
@@ -1688,10 +1694,6 @@ rtiff_memcpy_f16_line(Rtiff *rtiff, VipsPel *q, VipsPel *p, int n, void *client)
 {
 	VipsImage *im = (VipsImage *) client;
 	size_t len = (size_t) n * im->Bands;
-
-	if (im->BandFmt == VIPS_FORMAT_COMPLEX ||
-		im->BandFmt == VIPS_FORMAT_DPCOMPLEX)
-		len *= 2;
 
 	int i;
 
@@ -1880,7 +1882,14 @@ rtiff_set_header(Rtiff *rtiff, VipsImage *out)
 	if (TIFFGetField(rtiff->tiff, TIFFTAG_XMLPACKET, &data_len, &data))
 		vips_image_set_blob_copy(out, VIPS_META_XMP_NAME, data, data_len);
 
-	/* Read any IPTC metadata.
+#ifdef HAVE_TIFF_IPTC_METADATA
+	/* libtiff < 4.2.0 defines RichTIFFIPTC as LONG rather than UNDEFINED,
+	 * so the count returned by TIFFGetField() is in 32-bit values rather
+	 * than bytes. libtiff 4.5.0 added compatibility for reading tags
+	 * written with the legacy LONG type.
+	 * See:
+	 * https://gitlab.com/libtiff/libtiff/-/merge_requests/99
+	 * https://gitlab.com/libtiff/libtiff/-/merge_requests/374
 	 */
 	if (TIFFGetField(rtiff->tiff, TIFFTAG_RICHTIFFIPTC, &data_len, &data)) {
 		vips_image_set_blob_copy(out, VIPS_META_IPTC_NAME, data, data_len);
@@ -1890,6 +1899,7 @@ rtiff_set_header(Rtiff *rtiff, VipsImage *out)
 		 */
 		vips_image_set_blob_copy(out, "ipct-data", data, data_len);
 	}
+#endif /*HAVE_TIFF_IPTC_METADATA*/
 
 	/* Read any photoshop metadata.
 	 */
@@ -1899,6 +1909,15 @@ rtiff_set_header(Rtiff *rtiff, VipsImage *out)
 	if (rtiff->header.image_description)
 		vips_image_set_string(out, VIPS_META_IMAGEDESCRIPTION,
 			rtiff->header.image_description);
+
+	/* Hint the tile dimensions to our users.
+	 */
+	if (rtiff->header.tiled) {
+		vips_image_set_int(out,
+			VIPS_META_TILE_WIDTH, rtiff->header.tile_width);
+		vips_image_set_int(out,
+			VIPS_META_TILE_HEIGHT, rtiff->header.tile_height);
+	}
 
 	if (get_resolution(rtiff->tiff, out))
 		return -1;
@@ -1915,9 +1934,8 @@ rtiff_set_header(Rtiff *rtiff, VipsImage *out)
 	 * outside the lock and THINSTRIP would prevent parallel tile decode.
 	 */
 	vips_image_pipelinev(out,
-		rtiff->header.tiled
-			? VIPS_DEMAND_STYLE_SMALLTILE
-			: VIPS_DEMAND_STYLE_THINSTRIP,
+		rtiff->header.tiled ?
+			VIPS_DEMAND_STYLE_SMALLTILE : VIPS_DEMAND_STYLE_THINSTRIP,
 		NULL);
 
 	return 0;
@@ -1949,7 +1967,7 @@ rtiff_seq_start(VipsImage *out, void *a, void *b)
 	Rtiff *rtiff = (Rtiff *) a;
 	RtiffSeq *seq;
 
-	if (!(seq = VIPS_NEW(out, RtiffSeq)))
+	if (!(seq = VIPS_NEW(NULL, RtiffSeq)))
 		return NULL;
 	seq->rtiff = rtiff;
 	if (!(seq->buf = vips_malloc(NULL, rtiff->header.tile_size)))
@@ -2058,10 +2076,9 @@ rtiff_decompress_jpeg_set_memory(j_decompress_ptr cinfo,
 
 static int
 rtiff_decompress_jpeg_run(Rtiff *rtiff, j_decompress_ptr cinfo,
-	void *data, size_t data_len, void *out)
+	void *data, size_t data_len, void *tables, uint32_t tables_len,
+	void *out)
 {
-	void *tables;
-	uint32_t tables_len;
 	int bytes_per_pixel;
 	size_t bytes_per_scanline;
 	VipsPel *q;
@@ -2074,11 +2091,6 @@ rtiff_decompress_jpeg_run(Rtiff *rtiff, j_decompress_ptr cinfo,
 
 	/* Tables are optional.
 	 */
-	tables = NULL;
-	tables_len = 0;
-	(void) TIFFGetField(rtiff->tiff,
-		TIFFTAG_JPEGTABLES, &tables_len, &tables);
-
 	if (tables) {
 		rtiff_decompress_jpeg_set_memory(cinfo, tables, tables_len);
 		if (jpeg_read_header(cinfo, FALSE) !=
@@ -2124,7 +2136,13 @@ rtiff_decompress_jpeg_run(Rtiff *rtiff, j_decompress_ptr cinfo,
 		break;
 	}
 
+	/* bytes_per_pixel from photometric_interpretation must match the number
+	 * of components in the JPEG compressed tile.
+	 */
 	jpeg_calc_output_dimensions(cinfo);
+	if (cinfo->output_components != bytes_per_pixel)
+		return -1;
+
 	bytes_per_scanline = (size_t) cinfo->output_width * bytes_per_pixel;
 
 	/* Double-check tile dimensions.
@@ -2174,7 +2192,8 @@ rtiff_decompress_jpeg_emit_message(j_common_ptr cinfo, int msg_level)
 /* Decompress a tile of size coefficients into out.
  */
 static int
-rtiff_decompress_jpeg(Rtiff *rtiff, void *data, size_t data_len, void *out)
+rtiff_decompress_jpeg(Rtiff *rtiff, void *data, size_t data_len,
+	void *jpeg_tables, uint32_t jpeg_tables_len, void *out)
 {
 	struct jpeg_decompress_struct cinfo = { 0 };
 	ErrorManager eman;
@@ -2192,7 +2211,7 @@ rtiff_decompress_jpeg(Rtiff *rtiff, void *data, size_t data_len, void *out)
 		jpeg_create_decompress(&cinfo);
 
 		if (rtiff_decompress_jpeg_run(rtiff, &cinfo,
-				data, data_len, out)) {
+				data, data_len, jpeg_tables, jpeg_tables_len, out)) {
 			jpeg_destroy_decompress(&cinfo);
 			return -1;
 		}
@@ -2213,7 +2232,8 @@ rtiff_decompress_jpeg(Rtiff *rtiff, void *data, size_t data_len, void *out)
 #endif /*HAVE_JPEG*/
 
 static int
-rtiff_decompress_tile(Rtiff *rtiff, tdata_t *in, tsize_t size, tdata_t *out)
+rtiff_decompress_tile(Rtiff *rtiff, tdata_t *in, tsize_t size,
+	void *jpeg_tables, uint32_t jpeg_tables_len, tdata_t *out)
 {
 	g_assert(rtiff->header.we_decompress);
 
@@ -2233,7 +2253,8 @@ rtiff_decompress_tile(Rtiff *rtiff, tdata_t *in, tsize_t size, tdata_t *out)
 
 #ifdef HAVE_JPEG
 	case COMPRESSION_JPEG:
-		if (rtiff_decompress_jpeg(rtiff, in, size, out))
+		if (rtiff_decompress_jpeg(rtiff, in, size,
+				jpeg_tables, jpeg_tables_len, out))
 			return -1;
 		break;
 #endif /*HAVE_JPEG*/
@@ -2284,6 +2305,8 @@ rtiff_read_tile(RtiffSeq *seq, tdata_t *buf, int page, int x, int y)
 	Rtiff *rtiff = seq->rtiff;
 
 	tsize_t size;
+	void *jpeg_tables = NULL;
+	uint32_t jpeg_tables_len = 0;
 
 #ifdef DEBUG_VERBOSE
 	printf("rtiff_read_tile: page = %d, x = %d, y = %d, "
@@ -2313,14 +2336,35 @@ rtiff_read_tile(RtiffSeq *seq, tdata_t *buf, int page, int x, int y)
 			return -1;
 		}
 
+#ifdef HAVE_JPEG
+		if (rtiff->header.compression == COMPRESSION_JPEG) {
+			void *tables = NULL;
+			uint32_t tables_len = 0;
+
+			if (TIFFGetField(rtiff->tiff, TIFFTAG_JPEGTABLES,
+					&tables_len, &tables) &&
+				tables_len > 0) {
+				if (!(jpeg_tables = vips_malloc(NULL, tables_len))) {
+					g_rec_mutex_unlock(&rtiff->lock);
+					return -1;
+				}
+				memcpy(jpeg_tables, tables, tables_len);
+				jpeg_tables_len = tables_len;
+			}
+		}
+#endif /*HAVE_JPEG*/
+
 		g_rec_mutex_unlock(&rtiff->lock);
 
 		/* Decompress outside the lock, so we get parallelism.
 		 */
-		if (rtiff_decompress_tile(rtiff, seq->compressed_buf, size, buf)) {
+		if (rtiff_decompress_tile(rtiff, seq->compressed_buf, size,
+				jpeg_tables, jpeg_tables_len, buf)) {
+			VIPS_FREE(jpeg_tables);
 			vips_error("tiff2vips", _("decompress error tile %d x %d"), x, y);
 			return -1;
 		}
+		VIPS_FREE(jpeg_tables);
 	}
 	else {
 		g_rec_mutex_lock(&rtiff->lock);
@@ -2547,6 +2591,7 @@ rtiff_seq_stop(void *vseq, void *a, void *b)
 
 	VIPS_FREE(seq->buf);
 	VIPS_FREE(seq->compressed_buf);
+	VIPS_FREE(seq);
 
 	return 0;
 }
@@ -2557,17 +2602,30 @@ static int
 rtiff_unpremultiply(Rtiff *rtiff, VipsImage *in, VipsImage **out)
 {
 	if (rtiff->header.alpha_band != -1) {
+		VipsBandFormat start_format = in->BandFmt;
+
 		VipsImage *x;
 
-		if (
-			vips_unpremultiply(in, &x,
-				"alpha_band", rtiff->header.alpha_band,
-				NULL) ||
-			vips_cast(x, out, in->BandFmt, NULL)) {
-			g_object_unref(x);
+		if (vips_unpremultiply(in, &x,
+			"alpha_band", rtiff->header.alpha_band,
+			NULL))
+			return -1;
+		in = x;
+
+		if (vips_band_format_isint(start_format)) {
+			if (vips_rint(in, &x, NULL)) {
+				VIPS_UNREF(in);
+				return -1;
+			}
+			VIPS_UNREF(in);
+			in = x;
+		}
+
+		if (vips_cast(in, out, start_format, NULL)) {
+			VIPS_UNREF(in);
 			return -1;
 		}
-		g_object_unref(x);
+		VIPS_UNREF(in);
 	}
 	else {
 		*out = in;
@@ -3041,6 +3099,15 @@ rtiff_header_read(Rtiff *rtiff, RtiffHeader *header)
 			break;
 		}
 
+	/* We don't decompress jp2k tiles if jp2kload_source is blocked or
+	 * unavailable.
+	 */
+	if ((header->compression == JP2K_YCC ||
+			header->compression == JP2K_RGB ||
+			header->compression == JP2K_LOSSY) &&
+		!vips__foreign_load_jp2k_can_load())
+		return -1;
+
 	/* We must set this here since it'll change the value of scanline_size.
 	 */
 	rtiff_set_decode_format(rtiff);
@@ -3311,14 +3378,12 @@ rtiff_header_read(Rtiff *rtiff, RtiffHeader *header)
 		&extra_samples_count, &extra_samples_types);
 
 	header->alpha_band = -1;
-	if (extra_samples_count > 0) {
+	if (extra_samples_count > 0)
 		/* There must be exactly one band which is
 		 * EXTRASAMPLE_ASSOCALPHA. Note which one it is so we can
 		 * unpremultiply with the right channel.
 		 */
-		int i;
-
-		for (i = 0; i < extra_samples_count; i++)
+		for (int i = 0; i < extra_samples_count; i++)
 			if (extra_samples_types[i] == EXTRASAMPLE_ASSOCALPHA) {
 				if (header->alpha_band != -1)
 					g_warning("more than one alpha -- ignoring");
@@ -3326,7 +3391,6 @@ rtiff_header_read(Rtiff *rtiff, RtiffHeader *header)
 				header->alpha_band = header->samples_per_pixel -
 					extra_samples_count + i;
 			}
-	}
 
 	return 0;
 }
@@ -3343,7 +3407,8 @@ rtiff_header_equal(RtiffHeader *h1, RtiffHeader *h2)
 		h1->compression != h2->compression ||
 		h1->separate != h2->separate ||
 		h1->tiled != h2->tiled ||
-		h1->orientation != h2->orientation)
+		h1->orientation != h2->orientation ||
+		h1->read_as_rgba != h2->read_as_rgba)
 		return 0;
 
 	if (h1->tiled) {
@@ -3387,9 +3452,7 @@ rtiff_header_read_all(Rtiff *rtiff)
 	if (rtiff->n == -1)
 		rtiff->n = rtiff->n_pages - rtiff->page;
 	if (rtiff->n > 1) {
-		int i;
-
-		for (i = 1; i < rtiff->n; i++) {
+		for (int i = 1; i < rtiff->n; i++) {
 			RtiffHeader header;
 
 #ifdef DEBUG
@@ -3412,6 +3475,15 @@ rtiff_header_read_all(Rtiff *rtiff)
 		 */
 		rtiff->current_page = -1;
 	}
+
+	/* And the total image height has to be within VIPS_MAX_COORD.
+	 */
+	gint64 final_ysize = (gint64) rtiff->header.height * rtiff->n;
+    if (final_ysize <= 0 ||
+		final_ysize >= VIPS_MAX_COORD) {
+        vips_error("tiff2vips", "%s", _("image too large"));
+        return -1;
+    }
 
 	return 0;
 }

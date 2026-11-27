@@ -123,7 +123,7 @@ typedef enum {
 	VIPS_FAIL_ON_TRUNCATED,
 	VIPS_FAIL_ON_ERROR,
 	VIPS_FAIL_ON_WARNING,
-	VIPS_FAIL_ON_LAST
+	VIPS_FAIL_ON_LAST	/*< skip >*/
 } VipsFailOn;
 
 #define VIPS_TYPE_FOREIGN_LOAD (vips_foreign_load_get_type())
@@ -308,12 +308,27 @@ void vips_foreign_load_invalidate(VipsImage *image);
 		VIPS_TYPE_FOREIGN_SAVE, VipsForeignSaveClass))
 
 /**
+ * VIPS_FOREIGN_SAVEABLE_ALL_MASK:
+ *
+ * A mask for all [flags@ForeignSaveable] bits.
+ */
+#define VIPS_FOREIGN_SAVEABLE_ALL_MASK \
+	(VIPS_FOREIGN_SAVEABLE_MONO | \
+		VIPS_FOREIGN_SAVEABLE_RGB | \
+		VIPS_FOREIGN_SAVEABLE_CMYK | \
+		VIPS_FOREIGN_SAVEABLE_ALPHA | \
+		VIPS_FOREIGN_SAVEABLE_CICP | \
+		VIPS_FOREIGN_SAVEABLE_scRGB)
+
+/**
  * VipsForeignSaveable:
- * @VIPS_FOREIGN_SAVEABLE_ANY: saver supports everything (eg. TIFF)
+ * @VIPS_FOREIGN_SAVEABLE_ANY: does anything, no preprocessing (eg. TIFF)
  * @VIPS_FOREIGN_SAVEABLE_MONO: 1 band
  * @VIPS_FOREIGN_SAVEABLE_RGB: 3 bands
  * @VIPS_FOREIGN_SAVEABLE_CMYK: 4 bands
  * @VIPS_FOREIGN_SAVEABLE_ALPHA: an extra band
+ * @VIPS_FOREIGN_SAVEABLE_CICP: can save CICP images
+ * @VIPS_FOREIGN_SAVEABLE_scRGB: can save scRGB images
  *
  * The set of image types supported by a saver.
  *
@@ -326,12 +341,21 @@ typedef enum /*< flags >*/ {
 	VIPS_FOREIGN_SAVEABLE_RGB = 2,
 	VIPS_FOREIGN_SAVEABLE_CMYK = 4,
 	VIPS_FOREIGN_SAVEABLE_ALPHA = 8,
+	VIPS_FOREIGN_SAVEABLE_CICP = 16,
+	VIPS_FOREIGN_SAVEABLE_scRGB = 32,
 
-	VIPS_FOREIGN_SAVEABLE_ALL = (VIPS_FOREIGN_SAVEABLE_MONO |
-		VIPS_FOREIGN_SAVEABLE_RGB |
-		VIPS_FOREIGN_SAVEABLE_CMYK |
-		VIPS_FOREIGN_SAVEABLE_ALPHA)
+	VIPS_FOREIGN_SAVEABLE_ALL = VIPS_FOREIGN_SAVEABLE_ALL_MASK
 } VipsForeignSaveable;
+
+/**
+ * VIPS_FOREIGN_CODING_ALL_MASK:
+ *
+ * A mask for all [flags@ForeignCoding] bits.
+ */
+#define VIPS_FOREIGN_CODING_ALL_MASK \
+	(VIPS_FOREIGN_CODING_NONE | \
+		VIPS_FOREIGN_CODING_LABQ | \
+		VIPS_FOREIGN_CODING_RAD)
 
 /**
  * VipsForeignCoding:
@@ -350,10 +374,21 @@ typedef enum /*< flags >*/ {
 	VIPS_FOREIGN_CODING_LABQ = 1 << 1,
 	VIPS_FOREIGN_CODING_RAD = 1 << 2,
 
-	VIPS_FOREIGN_CODING_ALL = (VIPS_FOREIGN_CODING_NONE |
-		VIPS_FOREIGN_CODING_LABQ |
-		VIPS_FOREIGN_CODING_RAD)
+	VIPS_FOREIGN_CODING_ALL = VIPS_FOREIGN_CODING_ALL_MASK
 } VipsForeignCoding;
+
+/**
+ * VIPS_FOREIGN_KEEP_ALL_MASK:
+ *
+ * A mask for all [flags@ForeignKeep] bits.
+ */
+#define VIPS_FOREIGN_KEEP_ALL_MASK \
+	(VIPS_FOREIGN_KEEP_EXIF | \
+		VIPS_FOREIGN_KEEP_XMP | \
+		VIPS_FOREIGN_KEEP_IPTC | \
+		VIPS_FOREIGN_KEEP_ICC | \
+		VIPS_FOREIGN_KEEP_OTHER | \
+		VIPS_FOREIGN_KEEP_GAINMAP)
 
 /**
  * VipsForeignKeep:
@@ -362,7 +397,8 @@ typedef enum /*< flags >*/ {
  * @VIPS_FOREIGN_KEEP_XMP: keep XMP metadata
  * @VIPS_FOREIGN_KEEP_IPTC: keep IPTC metadata
  * @VIPS_FOREIGN_KEEP_ICC: keep ICC metadata
- * @VIPS_FOREIGN_KEEP_OTHER: keep other metadata (e.g. PNG comments and some TIFF tags)
+ * @VIPS_FOREIGN_KEEP_OTHER: keep other metadata (e.g. PNG comments)
+ * @VIPS_FOREIGN_KEEP_GAINMAP: keep the gainmap metadata
  * @VIPS_FOREIGN_KEEP_ALL: keep all metadata
  *
  * Which metadata to retain.
@@ -374,12 +410,9 @@ typedef enum /*< flags >*/ {
 	VIPS_FOREIGN_KEEP_IPTC = 1 << 2,
 	VIPS_FOREIGN_KEEP_ICC = 1 << 3,
 	VIPS_FOREIGN_KEEP_OTHER = 1 << 4,
+	VIPS_FOREIGN_KEEP_GAINMAP = 1 << 5,
 
-	VIPS_FOREIGN_KEEP_ALL = (VIPS_FOREIGN_KEEP_EXIF |
-		VIPS_FOREIGN_KEEP_XMP |
-		VIPS_FOREIGN_KEEP_IPTC |
-		VIPS_FOREIGN_KEEP_ICC |
-		VIPS_FOREIGN_KEEP_OTHER)
+	VIPS_FOREIGN_KEEP_ALL = VIPS_FOREIGN_KEEP_ALL_MASK
 } VipsForeignKeep;
 
 typedef struct _VipsForeignSave {
@@ -495,7 +528,7 @@ typedef enum {
 	VIPS_FOREIGN_SUBSAMPLE_AUTO,
 	VIPS_FOREIGN_SUBSAMPLE_ON,
 	VIPS_FOREIGN_SUBSAMPLE_OFF,
-	VIPS_FOREIGN_SUBSAMPLE_LAST
+	VIPS_FOREIGN_SUBSAMPLE_LAST	/*< skip >*/
 } VipsForeignSubsample;
 
 VIPS_API
@@ -539,7 +572,7 @@ typedef enum {
 	VIPS_FOREIGN_WEBP_PRESET_DRAWING,
 	VIPS_FOREIGN_WEBP_PRESET_ICON,
 	VIPS_FOREIGN_WEBP_PRESET_TEXT,
-	VIPS_FOREIGN_WEBP_PRESET_LAST
+	VIPS_FOREIGN_WEBP_PRESET_LAST	/*< skip >*/
 } VipsForeignWebpPreset;
 
 VIPS_API
@@ -597,7 +630,7 @@ typedef enum {
 	VIPS_FOREIGN_TIFF_COMPRESSION_WEBP,
 	VIPS_FOREIGN_TIFF_COMPRESSION_ZSTD,
 	VIPS_FOREIGN_TIFF_COMPRESSION_JP2K,
-	VIPS_FOREIGN_TIFF_COMPRESSION_LAST
+	VIPS_FOREIGN_TIFF_COMPRESSION_LAST	/*< skip >*/
 } VipsForeignTiffCompression;
 
 /**
@@ -613,7 +646,7 @@ typedef enum {
 	VIPS_FOREIGN_TIFF_PREDICTOR_NONE = 1,
 	VIPS_FOREIGN_TIFF_PREDICTOR_HORIZONTAL = 2,
 	VIPS_FOREIGN_TIFF_PREDICTOR_FLOAT = 3,
-	VIPS_FOREIGN_TIFF_PREDICTOR_LAST
+	VIPS_FOREIGN_TIFF_PREDICTOR_LAST	/*< skip >*/
 } VipsForeignTiffPredictor;
 
 /**
@@ -626,7 +659,7 @@ typedef enum {
 typedef enum {
 	VIPS_FOREIGN_TIFF_RESUNIT_CM,
 	VIPS_FOREIGN_TIFF_RESUNIT_INCH,
-	VIPS_FOREIGN_TIFF_RESUNIT_LAST
+	VIPS_FOREIGN_TIFF_RESUNIT_LAST	/*< skip >*/
 } VipsForeignTiffResunit;
 
 VIPS_API
@@ -716,6 +749,9 @@ VIPS_API
 int vips_magickload_buffer(void *buf, size_t len, VipsImage **out, ...)
 	G_GNUC_NULL_TERMINATED;
 VIPS_API
+int vips_magickload_source(VipsSource *source, VipsImage **out, ...)
+	G_GNUC_NULL_TERMINATED;
+VIPS_API
 int vips_magicksave(VipsImage *in, const char *filename, ...)
 	G_GNUC_NULL_TERMINATED;
 VIPS_API
@@ -790,7 +826,7 @@ typedef enum {
 	VIPS_FOREIGN_PPM_FORMAT_PPM,
 	VIPS_FOREIGN_PPM_FORMAT_PFM,
 	VIPS_FOREIGN_PPM_FORMAT_PNM,
-	VIPS_FOREIGN_PPM_FORMAT_LAST
+	VIPS_FOREIGN_PPM_FORMAT_LAST	/*< skip >*/
 } VipsForeignPpmFormat;
 
 VIPS_API
@@ -807,6 +843,25 @@ int vips_ppmsave(VipsImage *in, const char *filename, ...)
 	G_GNUC_NULL_TERMINATED;
 VIPS_API
 int vips_ppmsave_target(VipsImage *in, VipsTarget *target, ...)
+	G_GNUC_NULL_TERMINATED;
+
+VIPS_API
+int vips_qoiload(const char *filename, VipsImage **out, ...)
+	G_GNUC_NULL_TERMINATED;
+VIPS_API
+int vips_qoiload_buffer(void *buf, size_t len, VipsImage **out, ...)
+	G_GNUC_NULL_TERMINATED;
+VIPS_API
+int vips_qoiload_source(VipsSource *source, VipsImage **out, ...)
+	G_GNUC_NULL_TERMINATED;
+VIPS_API
+int vips_qoisave(VipsImage *in, const char *filename, ...)
+	G_GNUC_NULL_TERMINATED;
+VIPS_API
+int vips_qoisave_buffer(VipsImage *in, void **buf, size_t *len, ...)
+	G_GNUC_NULL_TERMINATED;
+VIPS_API
+int vips_qoisave_target(VipsImage *in, VipsTarget *target, ...)
 	G_GNUC_NULL_TERMINATED;
 
 VIPS_API
@@ -831,6 +886,29 @@ int vips_radsave_buffer(VipsImage *in, void **buf, size_t *len, ...)
 VIPS_API
 int vips_radsave_target(VipsImage *in, VipsTarget *target, ...)
 	G_GNUC_NULL_TERMINATED;
+
+/**
+ * VipsForeignPdfPageBox:
+ * @VIPS_FOREIGN_PDF_PAGE_BOX_MEDIA: media box
+ * @VIPS_FOREIGN_PDF_PAGE_BOX_CROP: crop box
+ * @VIPS_FOREIGN_PDF_PAGE_BOX_TRIM: trim box
+ * @VIPS_FOREIGN_PDF_PAGE_BOX_BLEED: bleed box
+ * @VIPS_FOREIGN_PDF_PAGE_BOX_ART: art box
+ *
+ * Each page of a PDF document can contain multiple page boxes,
+ * also known as boundary boxes or print marks.
+ *
+ * Each page box defines a region of the complete page that
+ * should be rendered. The default region is the crop box.
+ */
+typedef enum {
+	VIPS_FOREIGN_PDF_PAGE_BOX_MEDIA,
+	VIPS_FOREIGN_PDF_PAGE_BOX_CROP,
+	VIPS_FOREIGN_PDF_PAGE_BOX_TRIM,
+	VIPS_FOREIGN_PDF_PAGE_BOX_BLEED,
+	VIPS_FOREIGN_PDF_PAGE_BOX_ART,
+	VIPS_FOREIGN_PDF_PAGE_BOX_LAST /*< skip >*/
+} VipsForeignPdfPageBox;
 
 VIPS_API
 int vips_pdfload(const char *filename, VipsImage **out, ...)
@@ -873,6 +951,36 @@ int vips_gifsave_buffer(VipsImage *in, void **buf, size_t *len, ...)
 	G_GNUC_NULL_TERMINATED;
 VIPS_API
 int vips_gifsave_target(VipsImage *in, VipsTarget *target, ...)
+	G_GNUC_NULL_TERMINATED;
+
+VIPS_API
+int vips_dcrawload(const char *filename, VipsImage **out, ...)
+	G_GNUC_NULL_TERMINATED;
+VIPS_API
+int vips_dcrawload_buffer(void *buf, size_t len, VipsImage **out, ...)
+	G_GNUC_NULL_TERMINATED;
+VIPS_API
+int vips_dcrawload_source(VipsSource *source, VipsImage **out, ...)
+	G_GNUC_NULL_TERMINATED;
+
+VIPS_API
+int vips_uhdrload(const char *filename, VipsImage **out, ...)
+	G_GNUC_NULL_TERMINATED;
+VIPS_API
+int vips_uhdrload_buffer(void *buf, size_t len, VipsImage **out, ...)
+	G_GNUC_NULL_TERMINATED;
+VIPS_API
+int vips_uhdrload_source(VipsSource *source, VipsImage **out, ...)
+	G_GNUC_NULL_TERMINATED;
+
+VIPS_API
+int vips_uhdrsave(VipsImage *in, const char *filename, ...)
+	G_GNUC_NULL_TERMINATED;
+VIPS_API
+int vips_uhdrsave_buffer(VipsImage *in, void **buf, size_t *len, ...)
+	G_GNUC_NULL_TERMINATED;
+VIPS_API
+int vips_uhdrsave_target(VipsImage *in, VipsTarget *target, ...)
 	G_GNUC_NULL_TERMINATED;
 
 VIPS_API
@@ -958,7 +1066,7 @@ typedef enum {
 	VIPS_FOREIGN_DZ_LAYOUT_GOOGLE,
 	VIPS_FOREIGN_DZ_LAYOUT_IIIF,
 	VIPS_FOREIGN_DZ_LAYOUT_IIIF3,
-	VIPS_FOREIGN_DZ_LAYOUT_LAST
+	VIPS_FOREIGN_DZ_LAYOUT_LAST	/*< skip >*/
 } VipsForeignDzLayout;
 
 /**
@@ -973,7 +1081,7 @@ typedef enum {
 	VIPS_FOREIGN_DZ_DEPTH_ONEPIXEL,
 	VIPS_FOREIGN_DZ_DEPTH_ONETILE,
 	VIPS_FOREIGN_DZ_DEPTH_ONE,
-	VIPS_FOREIGN_DZ_DEPTH_LAST
+	VIPS_FOREIGN_DZ_DEPTH_LAST	/*< skip >*/
 } VipsForeignDzDepth;
 
 /**
@@ -982,13 +1090,13 @@ typedef enum {
  * @VIPS_FOREIGN_DZ_CONTAINER_ZIP: write tiles to a zip file
  * @VIPS_FOREIGN_DZ_CONTAINER_SZI: write to a szi file
  *
- * How many pyramid layers to create.
+ * What container format to use.
  */
 typedef enum {
 	VIPS_FOREIGN_DZ_CONTAINER_FS,
 	VIPS_FOREIGN_DZ_CONTAINER_ZIP,
 	VIPS_FOREIGN_DZ_CONTAINER_SZI,
-	VIPS_FOREIGN_DZ_CONTAINER_LAST
+	VIPS_FOREIGN_DZ_CONTAINER_LAST	/*< skip >*/
 } VipsForeignDzContainer;
 
 VIPS_API
@@ -1017,7 +1125,7 @@ typedef enum {
 	VIPS_FOREIGN_HEIF_COMPRESSION_AVC = 2,
 	VIPS_FOREIGN_HEIF_COMPRESSION_JPEG = 3,
 	VIPS_FOREIGN_HEIF_COMPRESSION_AV1 = 4,
-	VIPS_FOREIGN_HEIF_COMPRESSION_LAST
+	VIPS_FOREIGN_HEIF_COMPRESSION_LAST	/*< skip >*/
 } VipsForeignHeifCompression;
 
 /**
@@ -1039,7 +1147,7 @@ typedef enum {
 	VIPS_FOREIGN_HEIF_ENCODER_RAV1E,
 	VIPS_FOREIGN_HEIF_ENCODER_SVT,
 	VIPS_FOREIGN_HEIF_ENCODER_X265,
-	VIPS_FOREIGN_HEIF_ENCODER_LAST
+	VIPS_FOREIGN_HEIF_ENCODER_LAST	/*< skip >*/
 } VipsForeignHeifEncoder;
 
 #ifdef __cplusplus

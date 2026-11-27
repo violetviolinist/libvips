@@ -94,15 +94,14 @@ vips_avg_build(VipsObject *object)
 	VipsStatistic *statistic = VIPS_STATISTIC(object);
 	VipsAvg *avg = (VipsAvg *) object;
 
-	gint64 vals;
+	guint64 vals;
 	double average;
 
 	if (VIPS_OBJECT_CLASS(vips_avg_parent_class)->build(object))
 		return -1;
 
-	vals = (gint64) vips_image_get_width(statistic->in) *
-		vips_image_get_height(statistic->in) *
-		vips_image_get_bands(statistic->in);
+	vals = VIPS_IMAGE_N_PELS(statistic->ready) *
+		vips_image_get_bands(statistic->ready);
 	average = avg->sum / vals;
 	g_object_set(object, "out", average, NULL);
 
@@ -139,7 +138,7 @@ vips_avg_stop(VipsStatistic *statistic, void *seq)
 	{ \
 		TYPE *p = (TYPE *) in; \
 \
-		for (i = 0; i < sz; i++) \
+		for (int i = 0; i < sz; i++) \
 			m += p[i]; \
 	}
 
@@ -147,10 +146,8 @@ vips_avg_stop(VipsStatistic *statistic, void *seq)
 	{ \
 		TYPE *p = (TYPE *) in; \
 \
-		for (i = 0; i < sz; i++) { \
-			double mod = sqrt(p[0] * p[0] + p[1] * p[1]); \
-\
-			m += mod; \
+		for (int i = 0; i < sz; i++) { \
+			m += hypot(p[0], p[1]); \
 			p += 2; \
 		} \
 	}
@@ -159,20 +156,19 @@ vips_avg_stop(VipsStatistic *statistic, void *seq)
  */
 static int
 vips_avg_scan(VipsStatistic *statistic, void *seq,
-	int x, int y, void *in, int n)
+	int x, int y, void *in, int n, gboolean *stop)
 {
-	const int sz = n * vips_image_get_bands(statistic->in);
+	const int sz = n * vips_image_get_bands(statistic->ready);
 
 	double *sum = (double *) seq;
 
-	int i;
 	double m;
 
 	m = *sum;
 
 	/* Now generate code for all types.
 	 */
-	switch (vips_image_get_format(statistic->in)) {
+	switch (vips_image_get_format(statistic->ready)) {
 	case VIPS_FORMAT_UCHAR:
 		LOOP(unsigned char);
 		break;
@@ -255,7 +251,8 @@ vips_avg_init(VipsAvg *avg)
  * average for each band. For complex images, return the average modulus.
  *
  * ::: seealso
- *     [method@Image.stats], [method@Image.bandmean], [method@Image.deviate], [method@Image.rank]
+ *     [method@Image.stats], [method@Image.bandmean], [method@Image.deviate],
+ *     [method@Image.rank]
  *
  * Returns: 0 on success, -1 on error
  */

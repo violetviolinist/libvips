@@ -448,7 +448,7 @@ embed_profile_meta(TIFF *tif, VipsImage *im)
 }
 
 static int
-wtiff_handler_error(TIFF *tiff, void* user_data,
+wtiff_handler_error(TIFF *tiff, void *user_data,
 	const char *module, const char *fmt, va_list ap)
 {
 	vips_verror("vips2tiff", fmt, ap);
@@ -456,7 +456,7 @@ wtiff_handler_error(TIFF *tiff, void* user_data,
 }
 
 static int
-wtiff_handler_warning(TIFF *tiff, void* user_data,
+wtiff_handler_warning(TIFF *tiff, void *user_data,
 	const char *module, const char *fmt, va_list ap)
 {
 	g_logv(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING, fmt, ap);
@@ -591,6 +591,11 @@ wtiff_embed_xmp(Wtiff *wtiff, TIFF *tif)
 	return 0;
 }
 
+#ifdef HAVE_TIFF_IPTC_METADATA
+/* libtiff < 4.2.0 defines RichTIFFIPTC as LONG rather than UNDEFINED,
+ * producing TIFF files with incompatible IPTC metadata.
+ * See: https://gitlab.com/libtiff/libtiff/-/merge_requests/99
+ */
 static int
 wtiff_embed_iptc(Wtiff *wtiff, TIFF *tif)
 {
@@ -603,17 +608,6 @@ wtiff_embed_iptc(Wtiff *wtiff, TIFF *tif)
 			&data, &size))
 		return -1;
 
-	/* For no very good reason, libtiff stores IPTC as an array of
-	 * long, not byte.
-	 */
-	if (size & 3) {
-		g_warning("rounding up IPTC data length");
-		size /= 4;
-		size += 1;
-	}
-	else
-		size /= 4;
-
 	set_data64(tif, TIFFTAG_RICHTIFFIPTC, size, data);
 
 #ifdef DEBUG
@@ -622,6 +616,7 @@ wtiff_embed_iptc(Wtiff *wtiff, TIFF *tif)
 
 	return 0;
 }
+#endif /*HAVE_TIFF_IPTC_METADATA*/
 
 static int
 wtiff_embed_photoshop(Wtiff *wtiff, TIFF *tif)
@@ -907,6 +902,8 @@ wtiff_write_header(Wtiff *wtiff, Layer *layer)
 		wtiff->predictor != VIPS_FOREIGN_TIFF_PREDICTOR_NONE)
 		TIFFSetField(tif, TIFFTAG_PREDICTOR, wtiff->predictor);
 
+	/* One of the types we compress?
+	 */
 	for (i = 0; i < VIPS_NUMBER(wtiff_we_compress); i++)
 		if (wtiff->compression == wtiff_we_compress[i]) {
 			wtiff->we_compress = TRUE;
@@ -920,6 +917,13 @@ wtiff_write_header(Wtiff *wtiff, Layer *layer)
 		!wtiff->tile)
 		wtiff->we_compress = FALSE;
 
+	/* We don't compress jp2k tiles if jp2ksave_target is blocked or
+	 * unavailable.
+	 */
+	if (wtiff->compression == JP2K_LOSSY &&
+		!vips__foreign_save_jp2k_can_save())
+		return -1;
+
 	/* Don't write mad resolutions (eg. zero), it confuses some programs.
 	 */
 	TIFFSetField(tif, TIFFTAG_RESOLUTIONUNIT, wtiff->resunit);
@@ -929,7 +933,9 @@ wtiff_write_header(Wtiff *wtiff, Layer *layer)
 		VIPS_FCLIP(0.01, wtiff->yres, 1000000));
 
 	if (wtiff_embed_xmp(wtiff, tif) ||
+#ifdef HAVE_TIFF_IPTC_METADATA
 		wtiff_embed_iptc(wtiff, tif) ||
+#endif /*HAVE_TIFF_IPTC_METADATA*/
 		wtiff_embed_photoshop(wtiff, tif) ||
 		wtiff_embed_imagedescription(wtiff, tif) ||
 		wtiff_embed_profile(wtiff, tif))
@@ -1072,7 +1078,7 @@ wtiff_write_header(Wtiff *wtiff, Layer *layer)
 	 *
 	 * Don't set for logluv: libtiff does this for us.
 	 */
-	if (wtiff->input->Type != VIPS_INTERPRETATION_XYZ) {
+	if (wtiff->compression != COMPRESSION_SGILOG) {
 		int format;
 
 		format = SAMPLEFORMAT_UINT;
@@ -1311,6 +1317,15 @@ ready_to_write(Wtiff *wtiff)
 
 		/* Premultiply always makes a float -- cast back again.
 		 */
+		if (vips_band_format_isint(start_format)) {
+			if (vips_rint(input, &x, NULL)) {
+				VIPS_UNREF(input);
+				return -1;
+			}
+			VIPS_UNREF(input);
+			input = x;
+		}
+
 		if (vips_cast(input, &x, start_format, NULL)) {
 			VIPS_UNREF(input);
 			return -1;
@@ -1404,11 +1419,6 @@ wtiff_new(VipsImage *input, VipsTarget *target,
 		return NULL;
 	}
 
-	/* XYZ images are written as libtiff LOGLUV.
-	 */
-	if (wtiff->ready->Type == VIPS_INTERPRETATION_XYZ)
-		wtiff->compression = COMPRESSION_SGILOG;
-
 	/* Multipage image? 0 is the default for this argument.
 	 */
 	if (wtiff->page_height == 0)
@@ -1456,6 +1466,13 @@ wtiff_new(VipsImage *input, VipsTarget *target,
 		}
 	}
 
+	/* XYZ images are written as libtiff LOGLUV.
+	 */
+	if (wtiff->ready->Type == VIPS_INTERPRETATION_XYZ &&
+		wtiff->ready->Bands >= 3 &&
+		wtiff->ready->BandFmt == VIPS_FORMAT_FLOAT)
+		wtiff->compression = COMPRESSION_SGILOG;
+
 	/* If compression is off and we're writing a >4gb image, automatically
 	 * enable bigtiff.
 	 *
@@ -1473,8 +1490,7 @@ wtiff_new(VipsImage *input, VipsTarget *target,
 		if ((wtiff->tilew & 0xf) != 0 ||
 			(wtiff->tileh & 0xf) != 0) {
 			wtiff_free(wtiff);
-			vips_error("vips2tiff",
-				"%s", _("tile size not a multiple of 16"));
+			vips_error("vips2tiff", "%s", _("tile size not a multiple of 16"));
 			return NULL;
 		}
 	}
@@ -1518,6 +1534,16 @@ wtiff_new(VipsImage *input, VipsTarget *target,
 		wtiff->miniswhite = FALSE;
 	}
 
+	/* LABQ JPEG images can only be written in strip mode.
+	 */
+	if (wtiff->tile &&
+		wtiff->compression == COMPRESSION_JPEG &&
+		wtiff->ready->Coding == VIPS_CODING_LABQ) {
+		g_warning("can only save LABQ JPEG images "
+				  "in strip mode -- disabling tiling");
+		wtiff->tile = FALSE;
+	}
+
 	/* Sizeof a line of bytes in the TIFF tile.
 	 */
 	if (wtiff->ready->Coding == VIPS_CODING_LABQ)
@@ -1529,8 +1555,7 @@ wtiff_new(VipsImage *input, VipsTarget *target,
 	else if (wtiff->bitdepth == 4)
 		wtiff->tls = VIPS_ROUND_UP(wtiff->tilew, 2) / 2;
 	else
-		wtiff->tls = VIPS_IMAGE_SIZEOF_PEL(wtiff->ready) *
-			wtiff->tilew;
+		wtiff->tls = VIPS_IMAGE_SIZEOF_PEL(wtiff->ready) * wtiff->tilew;
 
 	return wtiff;
 }
@@ -1736,7 +1761,7 @@ wtiff_pack2tiff(Wtiff *wtiff, Layer *layer,
 			LabQ2LabC(q, p, area->width);
 		else if (wtiff->bitdepth > 0)
 			eightbit2nbit(wtiff, q, p, area->width);
-		else if (wtiff->input->Type == VIPS_INTERPRETATION_XYZ)
+		else if (wtiff->compression == COMPRESSION_SGILOG)
 			XYZ2tiffxyz(q, p, area->width, in->im->Bands);
 		else if ((in->im->Bands == 1 || in->im->Bands == 2) &&
 			wtiff->miniswhite)
@@ -1854,7 +1879,7 @@ wtiff_layer_row_allocate(VipsThreadState *state, void *a, gboolean *stop)
 #endif /*DEBUG_VERBOSE*/
 
 	if (row->x >= im->Xsize) {
-		*stop = TRUE;
+		g_atomic_int_set(stop, TRUE);
 #ifdef DEBUG_VERBOSE
 		printf("wtiff_layer_row_allocate: done\n");
 #endif /*DEBUG_VERBOSE*/
@@ -1980,20 +2005,26 @@ wtiff_layer_write_tiles(Wtiff *wtiff, Layer *layer, VipsRegion *strip)
 		 */
 		WtiffRow row = { wtiff, strip, layer, 0 };
 
+		VipsImage *x;
+		if (vips_copy(im, &x, NULL))
+			return -1;
+
 		/* We don't want threadpool_run to minimise on completion -- we need to
 		 * keep the cache on the pipeline before us.
 		 */
-		vips_image_set_int(im, "vips-no-minimise", 1);
+		vips_image_set_int(x, "vips-no-minimise", 1);
 
-		if (vips_threadpool_run(im,
+		if (vips_threadpool_run(x,
 				vips_thread_state_new,
 				wtiff_layer_row_allocate,
 				wtiff_layer_row_work,
 				NULL,
 				&row)) {
+			VIPS_UNREF(x);
 			wtiff_row_free(&row);
 			return -1;
 		}
+		VIPS_UNREF(x);
 
 		if (wtiff_row_write(&row, layer->tif)) {
 			wtiff_row_free(&row);
@@ -2060,7 +2091,7 @@ wtiff_layer_write_strip(Wtiff *wtiff, Layer *layer, VipsRegion *strip)
 			LabS2Lab16(wtiff->tbuf, p, im->Xsize, im->Bands);
 			p = wtiff->tbuf;
 		}
-		else if (wtiff->input->Type == VIPS_INTERPRETATION_XYZ) {
+		else if (wtiff->compression == COMPRESSION_SGILOG) {
 			XYZ2tiffxyz(wtiff->tbuf, p, im->Xsize, im->Bands);
 			p = wtiff->tbuf;
 		}
@@ -2370,6 +2401,7 @@ wtiff_copy_tiff(Wtiff *wtiff, TIFF *out, TIFF *in)
 	CopyField(TIFFTAG_ROWSPERSTRIP, ui32);
 	CopyField(TIFFTAG_SUBFILETYPE, ui32);
 	CopyField(TIFFTAG_PREDICTOR, ui16);
+	CopyField(TIFFTAG_SAMPLEFORMAT, ui16);
 
 	if (TIFFGetField(in, TIFFTAG_EXTRASAMPLES, &ui16, &a))
 		TIFFSetField(out, TIFFTAG_EXTRASAMPLES, ui16, a);
@@ -2389,7 +2421,9 @@ wtiff_copy_tiff(Wtiff *wtiff, TIFF *out, TIFF *in)
 	/* We can't copy profiles or xmp :( Set again from wtiff.
 	 */
 	if (wtiff_embed_xmp(wtiff, out) ||
+#ifdef HAVE_TIFF_IPTC_METADATA
 		wtiff_embed_iptc(wtiff, out) ||
+#endif /*HAVE_TIFF_IPTC_METADATA*/
 		wtiff_embed_photoshop(wtiff, out) ||
 		wtiff_embed_imagedescription(wtiff, out) ||
 		wtiff_embed_profile(wtiff, out))

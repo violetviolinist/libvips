@@ -95,6 +95,7 @@ libvips/arithmetic/subtract.c
 libvips/arithmetic/sum.c
 libvips/arithmetic/unary.c
 libvips/arithmetic/unaryconst.c
+libvips/colour/CICP2scRGB.c
 libvips/colour/CMYK2XYZ.c
 libvips/colour/colour.c
 libvips/colour/colourspace.c
@@ -115,17 +116,23 @@ libvips/colour/LabS2Lab.c
 libvips/colour/LabS2LabQ.c
 libvips/colour/LCh2Lab.c
 libvips/colour/LCh2UCS.c
+libvips/colour/Oklab2Oklch.c
+libvips/colour/Oklab2XYZ.c
+libvips/colour/Oklch2Oklab.c
 libvips/colour/profile_load.c
 libvips/colour/profiles.c
 libvips/colour/rad2float.c
 libvips/colour/scRGB2BW.c
+libvips/colour/scRGB2CICP.c
 libvips/colour/scRGB2sRGB.c
 libvips/colour/scRGB2XYZ.c
 libvips/colour/sRGB2HSV.c
 libvips/colour/sRGB2scRGB.c
 libvips/colour/UCS2LCh.c
+libvips/colour/UHDR2scRGB.c
 libvips/colour/XYZ2CMYK.c
 libvips/colour/XYZ2Lab.c
+libvips/colour/XYZ2Oklab.c
 libvips/colour/XYZ2scRGB.c
 libvips/colour/XYZ2Yxy.c
 libvips/colour/Yxy2XYZ.c
@@ -234,6 +241,7 @@ libvips/foreign/cairo.c
 libvips/foreign/cgifsave.c
 libvips/foreign/csvload.c
 libvips/foreign/csvsave.c
+libvips/foreign/dcrawload.c
 libvips/foreign/dzsave.c
 libvips/foreign/exif.c
 libvips/foreign/fits.c
@@ -272,6 +280,8 @@ libvips/foreign/pngsave.c
 libvips/foreign/popplerload.c
 libvips/foreign/ppmload.c
 libvips/foreign/ppmsave.c
+libvips/foreign/qoiload.c
+libvips/foreign/qoisave.c
 libvips/foreign/quantise.c
 libvips/foreign/radiance.c
 libvips/foreign/radload.c
@@ -285,6 +295,8 @@ libvips/foreign/tiff2vips.c
 libvips/foreign/tiff.c
 libvips/foreign/tiffload.c
 libvips/foreign/tiffsave.c
+libvips/foreign/uhdrload.c
+libvips/foreign/uhdrsave.c
 libvips/foreign/vips2jpeg.c
 libvips/foreign/vips2magick.c
 libvips/foreign/vips2tiff.c
@@ -313,6 +325,7 @@ libvips/histogram/hist_plot.c
 libvips/histogram/hist_unary.c
 libvips/histogram/maplut.c
 libvips/histogram/percent.c
+libvips/histogram/percent_lum.c
 libvips/histogram/stdif.c
 libvips/iofuncs/buf.c
 libvips/iofuncs/buffer.c

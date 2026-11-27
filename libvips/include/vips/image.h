@@ -112,7 +112,9 @@ typedef enum {
 	VIPS_INTERPRETATION_MATRIX = 27,
 	VIPS_INTERPRETATION_scRGB = 28,
 	VIPS_INTERPRETATION_HSV = 29,
-	VIPS_INTERPRETATION_LAST = 30
+	VIPS_INTERPRETATION_OKLAB = 30,
+	VIPS_INTERPRETATION_OKLCH = 31,
+	VIPS_INTERPRETATION_LAST = 32	/*< skip >*/
 } VipsInterpretation;
 
 typedef enum {
@@ -127,7 +129,7 @@ typedef enum {
 	VIPS_FORMAT_COMPLEX = 7,
 	VIPS_FORMAT_DOUBLE = 8,
 	VIPS_FORMAT_DPCOMPLEX = 9,
-	VIPS_FORMAT_LAST = 10
+	VIPS_FORMAT_LAST = 10	/*< skip >*/
 } VipsBandFormat;
 
 typedef enum {
@@ -135,14 +137,14 @@ typedef enum {
 	VIPS_CODING_NONE = 0,
 	VIPS_CODING_LABQ = 2,
 	VIPS_CODING_RAD = 6,
-	VIPS_CODING_LAST = 7
+	VIPS_CODING_LAST = 7	/*< skip >*/
 } VipsCoding;
 
 typedef enum {
 	VIPS_ACCESS_RANDOM,
 	VIPS_ACCESS_SEQUENTIAL,
-	VIPS_ACCESS_SEQUENTIAL_UNBUFFERED,
-	VIPS_ACCESS_LAST
+	VIPS_ACCESS_SEQUENTIAL_UNBUFFERED VIPS_DEPRECATED_ENUMERATOR_IN_8_18_FOR(VIPS_ACCESS_SEQUENTIAL),
+	VIPS_ACCESS_LAST	/*< skip >*/
 } VipsAccess;
 
 typedef void *(*VipsStartFn)(VipsImage *out, void *a, void *b);
@@ -224,7 +226,7 @@ struct _VipsImage {
 	char *Hist;		/* don't use, see vips_image_get_history() */
 	char *filename; /* pointer to copy of filename */
 	VipsPel *data;	/* start of image data for WIO */
-	int kill;		/* set to non-zero to block eval */
+	int kill;		/* (atomic) - set to non-zero to block eval */
 
 	/* Everything below this private and only used internally by
 	 * VipsImage.
@@ -547,6 +549,8 @@ gboolean vips_image_hasalpha(VipsImage *image);
 
 VIPS_API
 VipsImage *vips_image_copy_memory(VipsImage *image);
+VIPS_API
+VipsImage *vips_image_copy_draw(VipsImage *image);
 VIPS_API
 int vips_image_wio_input(VipsImage *image);
 VIPS_API

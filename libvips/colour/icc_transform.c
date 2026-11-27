@@ -45,6 +45,8 @@
  * 	- better rejection of broken embedded profiles
  * 29/3/21 [hanssonrickard]
  * 	- add black_point_compensation
+ * 11/7/26 lancylot2004
+ * 	- use the lcms float path for float input
  */
 
 /*
@@ -119,8 +121,8 @@
  * @VIPS_PCS_XYZ: use XYZ as the Profile Connection Space
  *
  * Pick a Profile Connection Space for [method@Image.icc_import] and
- * [method@Image.icc_export]. LAB is usually best, XYZ can be more convenient in some
- * cases.
+ * [method@Image.icc_export]. LAB is usually best, XYZ can be more
+ * convenient in some cases.
  */
 
 /**
@@ -219,41 +221,72 @@ is_pcs(cmsHPROFILE profile)
 /* Info for all supported lcms profile signatures.
  */
 typedef struct _VipsIccInfo {
-	int signature;
+	cmsColorSpaceSignature signature;
 	int bands;
-	guint lcms_type8;
-	guint lcms_type16;
+	int pixel_type;
 } VipsIccInfo;
 
 static VipsIccInfo vips_icc_info_table[] = {
-	{ cmsSigGrayData, 1, TYPE_GRAY_8, TYPE_GRAY_16 },
+	{ cmsSigGrayData, 1, PT_GRAY },
 
-	{ cmsSigRgbData, 3, TYPE_RGB_8, TYPE_RGB_16 },
-	{ cmsSigLabData, 3, TYPE_Lab_FLT, TYPE_Lab_16 },
-	{ cmsSigXYZData, 3, TYPE_XYZ_FLT, TYPE_XYZ_16 },
+	{ cmsSigRgbData, 3, PT_RGB },
+	{ cmsSigLabData, 3, PT_Lab },
+	{ cmsSigXYZData, 3, PT_XYZ },
 
-	{ cmsSigCmykData, 4, TYPE_CMYK_8, TYPE_CMYK_16 },
-	{ cmsSig4colorData, 4, TYPE_CMYK_8, TYPE_CMYK_16 },
-	{ cmsSig5colorData, 5, TYPE_CMYK5_8, TYPE_CMYK5_16 },
-	{ cmsSig6colorData, 6, TYPE_CMYK6_8, TYPE_CMYK6_16 },
-	{ cmsSig7colorData, 7, TYPE_CMYK7_8, TYPE_CMYK7_16 },
-	{ cmsSig8colorData, 8, TYPE_CMYK8_8, TYPE_CMYK8_16 },
-	{ cmsSig9colorData, 9, TYPE_CMYK9_8, TYPE_CMYK9_16 },
-	{ cmsSig10colorData, 10, TYPE_CMYK10_8, TYPE_CMYK10_16 },
-	{ cmsSig11colorData, 11, TYPE_CMYK11_8, TYPE_CMYK11_16 },
-	{ cmsSig12colorData, 12, TYPE_CMYK12_8, TYPE_CMYK12_16 },
+	{ cmsSigCmykData, 4, PT_CMYK },
+	{ cmsSig4colorData, 4, PT_CMYK },
+	{ cmsSig5colorData, 5, PT_MCH5 },
+	{ cmsSig6colorData, 6, PT_MCH6 },
+	{ cmsSig7colorData, 7, PT_MCH7 },
+	{ cmsSig8colorData, 8, PT_MCH8 },
+	{ cmsSig9colorData, 9, PT_MCH9 },
+	{ cmsSig10colorData, 10, PT_MCH10 },
+	{ cmsSig11colorData, 11, PT_MCH11 },
+	{ cmsSig12colorData, 12, PT_MCH12 },
 };
 
 static VipsIccInfo *
 vips_icc_info(int signature)
 {
-	int i;
-
-	for (i = 0; i < VIPS_NUMBER(vips_icc_info_table); i++)
+	for (int i = 0; i < VIPS_NUMBER(vips_icc_info_table); i++)
 		if (vips_icc_info_table[i].signature == signature)
 			return &vips_icc_info_table[i];
 
 	return NULL;
+}
+
+static cmsUInt32Number
+vips_icc_make_lcms_format(VipsIccInfo *info, int bytes)
+{
+	return FLOAT_SH(bytes == 4 ? 1 : 0) |
+		COLORSPACE_SH(info->pixel_type) |
+		CHANNELS_SH(info->bands) |
+		BYTES_SH(bytes);
+}
+
+/* Pick the vips format and lcms encoding for a device-space input.
+ */
+static void
+vips_icc_pick_input_format(VipsColourCode *code,
+	VipsIcc *icc, VipsIccInfo *info)
+{
+	switch (code->in->BandFmt) {
+	case VIPS_FORMAT_FLOAT:
+	case VIPS_FORMAT_DOUBLE:
+		code->input_format = VIPS_FORMAT_FLOAT;
+		icc->in_icc_format = vips_icc_make_lcms_format(info, 4);
+		break;
+
+	case VIPS_FORMAT_USHORT:
+		code->input_format = VIPS_FORMAT_USHORT;
+		icc->in_icc_format = vips_icc_make_lcms_format(info, 2);
+		break;
+
+	default:
+		code->input_format = VIPS_FORMAT_UCHAR;
+		icc->in_icc_format = vips_icc_make_lcms_format(info, 1);
+		break;
+	}
 }
 
 static int
@@ -281,8 +314,7 @@ vips_icc_build(VipsObject *object)
 		signature = cmsGetColorSpace(icc->in_profile);
 		if (!(info = vips_icc_info(signature))) {
 			vips_error(class->nickname,
-				_("unimplemented input color space 0x%x"),
-				signature);
+				_("unimplemented input color space 0x%x"), signature);
 			return -1;
 		}
 
@@ -290,38 +322,25 @@ vips_icc_build(VipsObject *object)
 
 		switch (signature) {
 		case cmsSigGrayData:
-			code->input_format = code->in->BandFmt == VIPS_FORMAT_USHORT
-				? VIPS_FORMAT_USHORT
-				: VIPS_FORMAT_UCHAR;
-			icc->in_icc_format = code->in->BandFmt == VIPS_FORMAT_USHORT
-				? info->lcms_type16
-				: info->lcms_type8;
-			break;
-
 		case cmsSigRgbData:
-			code->input_format = code->in->BandFmt == VIPS_FORMAT_USHORT
-				? VIPS_FORMAT_USHORT
-				: VIPS_FORMAT_UCHAR;
-			icc->in_icc_format = code->in->BandFmt == VIPS_FORMAT_USHORT
-				? info->lcms_type16
-				: info->lcms_type8;
+			vips_icc_pick_input_format(code, icc, info);
 			break;
 
 		case cmsSigLabData:
 			code->input_format = VIPS_FORMAT_FLOAT;
-			code->input_interpretation =
-				VIPS_INTERPRETATION_LAB;
-			icc->in_icc_format = info->lcms_type8;
+			code->input_interpretation = VIPS_INTERPRETATION_LAB;
+			icc->in_icc_format = vips_icc_make_lcms_format(info, 4);
 			break;
 
 		case cmsSigXYZData:
 			code->input_format = VIPS_FORMAT_FLOAT;
-			code->input_interpretation =
-				VIPS_INTERPRETATION_XYZ;
-			icc->in_icc_format = info->lcms_type8;
+			code->input_interpretation = VIPS_INTERPRETATION_XYZ;
+			icc->in_icc_format = vips_icc_make_lcms_format(info, 4);
 			break;
 
 		case cmsSigCmykData:
+		case cmsSig4colorData:
+			code->input_interpretation = VIPS_INTERPRETATION_CMYK;
 		case cmsSig5colorData:
 		case cmsSig6colorData:
 		case cmsSig7colorData:
@@ -332,16 +351,7 @@ vips_icc_build(VipsObject *object)
 		case cmsSig12colorData:
 			/* Treat as forms of CMYK.
 			 */
-			info = vips_icc_info(
-				cmsGetColorSpace(icc->in_profile));
-
-			code->input_format = code->in->BandFmt == VIPS_FORMAT_USHORT
-				? VIPS_FORMAT_USHORT
-				: VIPS_FORMAT_UCHAR;
-			icc->in_icc_format =
-				code->in->BandFmt == VIPS_FORMAT_USHORT
-				? info->lcms_type16
-				: info->lcms_type8;
+			vips_icc_pick_input_format(code, icc, info);
 			break;
 
 		default:
@@ -372,9 +382,8 @@ vips_icc_build(VipsObject *object)
 			colour->format = icc->depth == 8
 				? VIPS_FORMAT_UCHAR
 				: VIPS_FORMAT_USHORT;
-			icc->out_icc_format = icc->depth == 16
-				? info->lcms_type16
-				: info->lcms_type8;
+			icc->out_icc_format = vips_icc_make_lcms_format(info,
+				icc->depth == 16 ? 2 : 1);
 			break;
 
 		case cmsSigRgbData:
@@ -384,24 +393,24 @@ vips_icc_build(VipsObject *object)
 			colour->format = icc->depth == 8
 				? VIPS_FORMAT_UCHAR
 				: VIPS_FORMAT_USHORT;
-			icc->out_icc_format = icc->depth == 16
-				? info->lcms_type16
-				: info->lcms_type8;
+			icc->out_icc_format = vips_icc_make_lcms_format(info,
+				icc->depth == 16 ? 2 : 1);
 			break;
 
 		case cmsSigLabData:
 			colour->interpretation = VIPS_INTERPRETATION_LAB;
 			colour->format = VIPS_FORMAT_FLOAT;
-			icc->out_icc_format = info->lcms_type16;
+			icc->out_icc_format = vips_icc_make_lcms_format(info, 2);
 			break;
 
 		case cmsSigXYZData:
 			colour->interpretation = VIPS_INTERPRETATION_XYZ;
 			colour->format = VIPS_FORMAT_FLOAT;
-			icc->out_icc_format = info->lcms_type16;
+			icc->out_icc_format = vips_icc_make_lcms_format(info, 2);
 			break;
 
 		case cmsSigCmykData:
+		case cmsSig4colorData:
 		case cmsSig5colorData:
 		case cmsSig6colorData:
 		case cmsSig7colorData:
@@ -416,9 +425,8 @@ vips_icc_build(VipsObject *object)
 			colour->format = icc->depth == 8
 				? VIPS_FORMAT_UCHAR
 				: VIPS_FORMAT_USHORT;
-			icc->out_icc_format = icc->depth == 16
-				? info->lcms_type16
-				: info->lcms_type8;
+			icc->out_icc_format = vips_icc_make_lcms_format(info,
+				icc->depth == 16 ? 2 : 1);
 			break;
 
 		default:
@@ -433,8 +441,7 @@ vips_icc_build(VipsObject *object)
 		icc->out_profile &&
 		is_pcs(icc->in_profile) &&
 		is_pcs(icc->out_profile)) {
-		vips_error(class->nickname,
-			"%s", _("no device profile"));
+		vips_error(class->nickname, "%s", _("no device profile"));
 		return -1;
 	}
 
@@ -491,20 +498,18 @@ vips_icc_print_profile(const char *name, cmsHPROFILE profile)
 		"copyright"
 	};
 
-	int i;
 	cmsUInt32Number n_bytes;
 	cmsUInt32Number n_intents;
 	cmsUInt32Number *intent_codes;
 	char **intent_descriptions;
 
 	printf("icc profile %s: %p\n", name, profile);
-	for (i = 0; i < VIPS_NUMBER(info_types); i++) {
+	for (int i = 0; i < VIPS_NUMBER(info_types); i++) {
 		if ((n_bytes = cmsGetProfileInfoASCII(profile,
 				 info_types[i], "en", "US",
 				 NULL, 0))) {
-			char *buffer;
+			char *buffer = VIPS_ARRAY(NULL, n_bytes, char);
 
-			buffer = VIPS_ARRAY(NULL, n_bytes, char);
 			(void) cmsGetProfileInfoASCII(profile,
 				info_types[i], "en", "US",
 				buffer, n_bytes);
@@ -535,7 +540,7 @@ vips_icc_print_profile(const char *name, cmsHPROFILE profile)
 	intent_descriptions = VIPS_ARRAY(NULL, n_intents, char *);
 	(void) cmsGetSupportedIntents(n_intents,
 		intent_codes, intent_descriptions);
-	for (i = 0; i < n_intents; i++) {
+	for (int i = 0; i < n_intents; i++) {
 		printf("  %#x: %s, in CLUT = %d, out CLUT = %d\n",
 			intent_codes[i], intent_descriptions[i],
 			cmsIsCLUT(profile,
@@ -554,43 +559,16 @@ vips_icc_print_profile(const char *name, cmsHPROFILE profile)
 static gboolean
 vips_image_is_profile_compatible(VipsImage *image, int profile_bands)
 {
-	switch (image->Type) {
-	case VIPS_INTERPRETATION_B_W:
-	case VIPS_INTERPRETATION_GREY16:
-		/* The ICC profile needs to be monochrome.
-		 */
-		return profile_bands == 1;
+	int bands = vips_interpretation_bands(image->Type);
 
-	case VIPS_INTERPRETATION_XYZ:
-	case VIPS_INTERPRETATION_LAB:
-	case VIPS_INTERPRETATION_LABQ:
-	case VIPS_INTERPRETATION_RGB:
-	case VIPS_INTERPRETATION_CMC:
-	case VIPS_INTERPRETATION_LCH:
-	case VIPS_INTERPRETATION_LABS:
-	case VIPS_INTERPRETATION_sRGB:
-	case VIPS_INTERPRETATION_YXY:
-	case VIPS_INTERPRETATION_RGB16:
-	case VIPS_INTERPRETATION_scRGB:
-	case VIPS_INTERPRETATION_HSV:
-		/* The band count in the ICC profile must correspond to that of
-		 * the image, with a maximum of 3 bands allowed.
-		 */
-		return VIPS_MIN(3, image->Bands) == profile_bands;
-
-	case VIPS_INTERPRETATION_CMYK:
-		/* CMYK images can only be imported if the ICC-profile has at
-		 * least 4 bands thereby blocking the usage of RGB profiles.
-		 */
+	// CMYK can mean more than 4 bands for eg. hexachrome
+	if (image->Type == VIPS_INTERPRETATION_CMYK)
 		return profile_bands >= 4;
 
-	case VIPS_INTERPRETATION_MULTIBAND:
-	case VIPS_INTERPRETATION_HISTOGRAM:
-	case VIPS_INTERPRETATION_MATRIX:
-	case VIPS_INTERPRETATION_FOURIER:
-	default:
+	if (bands > 0)
+		return bands == profile_bands;
+	else
 		return image->Bands >= profile_bands;
-	}
 }
 
 /* Load a profile from a blob and check compatibility with image, intent and
@@ -857,12 +835,12 @@ vips_icc_import_build(VipsObject *object)
 	 */
 	if (icc->non_standard_input_profile &&
 		icc->in_blob) {
-		const void *data;
-		size_t size;
+		GValue blob = G_VALUE_INIT;
 
-		data = vips_blob_get(icc->in_blob, &size);
-		vips_image_set_blob(colour->out, VIPS_META_ICC_NAME,
-			NULL, data, size);
+		g_value_init(&blob, VIPS_TYPE_BLOB);
+		g_value_set_boxed(&blob, icc->in_blob);
+		vips_image_set(colour->out, VIPS_META_ICC_NAME, &blob);
+		g_value_unset(&blob);
 	}
 
 	return 0;
@@ -871,9 +849,7 @@ vips_icc_import_build(VipsObject *object)
 static void
 decode_lab(guint16 *fixed, float *lab, int n)
 {
-	int i;
-
-	for (i = 0; i < n; i++) {
+	for (int i = 0; i < n; i++) {
 		/* cmsLabEncoded2Float inlined.
 		 */
 		lab[0] = (double) fixed[0] / 655.35;
@@ -893,9 +869,7 @@ decode_lab(guint16 *fixed, float *lab, int n)
 static void
 decode_xyz(guint16 *fixed, float *xyz, int n)
 {
-	int i;
-
-	for (i = 0; i < n; i++) {
+	for (int i = 0; i < n; i++) {
 		/* cmsXYZEncoded2Float inlined.
 		 */
 		float X = fixed[0] / 32768.0;
@@ -910,15 +884,9 @@ decode_xyz(guint16 *fixed, float *xyz, int n)
 		 * Bradford transformation. See:
 		 * https://fujiwaratko.sakura.ne.jp/infosci/colorspace/bradford_e.html
 		 */
-		xyz[0] = 0.955513F * X +
-			-0.023073F * Y +
-			0.063309F * Z;
-		xyz[1] = -0.028325F * X +
-			1.009942F * Y +
-			0.021055F * Z;
-		xyz[2] = 0.012329F * X +
-			-0.020536F * Y +
-			1.330714F * Z;
+		xyz[0] =  0.955513F * X + -0.023073F * Y + 0.063309F * Z;
+		xyz[1] = -0.028325F * X +  1.009942F * Y + 0.021055F * Z;
+		xyz[2] =  0.012329F * X + -0.020536F * Y + 1.330714F * Z;
 
 		xyz += 3;
 		fixed += 3;
@@ -934,7 +902,6 @@ vips_icc_import_line(VipsColour *colour, VipsPel *out, VipsPel **in, int width)
 
 	VipsPel *p;
 	float *q;
-	int i;
 
 	/* Transform to PCS pixels here.
 	 */
@@ -942,7 +909,7 @@ vips_icc_import_line(VipsColour *colour, VipsPel *out, VipsPel **in, int width)
 
 	p = (VipsPel *) in[0];
 	q = (float *) out;
-	for (i = 0; i < width; i += PIXEL_BUFFER_SIZE) {
+	for (int i = 0; i < width; i += PIXEL_BUFFER_SIZE) {
 		const int chunk = VIPS_MIN(width - i, PIXEL_BUFFER_SIZE);
 
 		cmsDoTransform(icc->trans, p, encoded, chunk);
@@ -1062,9 +1029,7 @@ vips_icc_export_build(VipsObject *object)
 static void
 encode_xyz(float *in, float *out, int n)
 {
-	int i;
-
-	for (i = 0; i < n; i++) {
+	for (int i = 0; i < n; i++) {
 		float X = in[0] / SCALE;
 		float Y = in[1] / SCALE;
 		float Z = in[2] / SCALE;
@@ -1073,15 +1038,9 @@ encode_xyz(float *in, float *out, int n)
 		 * Bradford transformation. See:
 		 * https://fujiwaratko.sakura.ne.jp/infosci/colorspace/bradford_e.html
 		 */
-		out[0] = 1.047886F * X +
-			0.022919F * Y +
-			-0.050216F * Z;
-		out[1] = 0.029582F * X +
-			0.990484F * Y +
-			-0.017079F * Z;
-		out[2] = -0.009252F * X +
-			0.015073F * Y +
-			0.751678F * Z;
+		out[0] =  1.047886F * X + 0.022919F * Y + -0.050216F * Z;
+		out[1] =  0.029582F * X + 0.990484F * Y + -0.017079F * Z;
+		out[2] = -0.009252F * X + 0.015073F * Y +  0.751678F * Z;
 
 		in += 3;
 		out += 3;
@@ -1096,7 +1055,6 @@ vips_icc_export_line_xyz(VipsColour *colour,
 
 	float *p;
 	VipsPel *q;
-	int x;
 
 	/* Buffer of PCS pixels we transform to device space.
 	 */
@@ -1104,7 +1062,7 @@ vips_icc_export_line_xyz(VipsColour *colour,
 
 	p = (float *) in[0];
 	q = (VipsPel *) out;
-	for (x = 0; x < width; x += PIXEL_BUFFER_SIZE) {
+	for (int x = 0; x < width; x += PIXEL_BUFFER_SIZE) {
 		const int chunk = VIPS_MIN(width - x, PIXEL_BUFFER_SIZE);
 
 		encode_xyz(p, encoded, chunk);
@@ -1310,7 +1268,6 @@ vips_icc_ac2rc(VipsImage *in, VipsImage **out, const char *profile_filename)
 	double X, Y, Z;
 	double *add;
 	double *mul;
-	int i;
 
 #ifdef G_OS_WIN32
 	if (!(profile = cmsOpenProfileFromFile(profile_filename, "r")))
@@ -1324,6 +1281,7 @@ vips_icc_ac2rc(VipsImage *in, VipsImage **out, const char *profile_filename)
 #endif /*DEBUG*/
 
 	if (!(media = cmsReadTag(profile, cmsSigMediaWhitePointTag))) {
+		cmsCloseProfile(profile);
 		vips_error("vips_icc_ac2rc",
 			"%s", _("unable to get media white point"));
 		return -1;
@@ -1347,14 +1305,14 @@ vips_icc_ac2rc(VipsImage *in, VipsImage **out, const char *profile_filename)
 
 	/* There might be extra bands off to the right somewhere.
 	 */
-	for (i = 0; i < in->Bands; i++)
+	for (int i = 0; i < in->Bands; i++)
 		add[i] = 0.0;
 
 	mul[0] = VIPS_D50_X0 / (X * 100.0);
 	mul[1] = VIPS_D50_Y0 / (Y * 100.0);
 	mul[2] = VIPS_D50_Z0 / (Z * 100.0);
 
-	for (i = 3; i < in->Bands; i++)
+	for (int i = 3; i < in->Bands; i++)
 		mul[i] = 1.0;
 
 	if (vips_linear(in, &t, add, mul, in->Bands, NULL)) {
@@ -1419,8 +1377,7 @@ vips_icc_present(void)
 int
 vips_icc_ac2rc(VipsImage *in, VipsImage **out, const char *profile_filename)
 {
-	vips_error("VipsIcc", "%s",
-		_("libvips configured without lcms support"));
+	vips_error("VipsIcc", "%s", _("libvips configured without lcms support"));
 
 	return -1;
 }

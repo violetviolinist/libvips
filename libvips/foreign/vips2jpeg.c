@@ -156,7 +156,6 @@
 
 #define ICC_MARKER (JPEG_APP0 + 2) /* JPEG marker code for ICC */
 #define ICC_OVERHEAD_LEN 14		   /* size of non-profile data in APP2 */
-#define MAX_BYTES_IN_MARKER 65533  /* maximum data len of a JPEG marker */
 #define MAX_DATA_BYTES_IN_MARKER (MAX_BYTES_IN_MARKER - ICC_OVERHEAD_LEN)
 
 const char *vips__jpeg_message_table[] = {
@@ -736,9 +735,6 @@ write_vips(Write *write, VipsImage *in, int Q, const char *profile,
 	 */
 	g_assert(in->BandFmt == VIPS_FORMAT_UCHAR);
 	g_assert(in->Coding == VIPS_CODING_NONE);
-	g_assert(in->Bands == 1 ||
-		in->Bands == 3 ||
-		in->Bands == 4);
 
 	/* Check input image.
 	 */
@@ -809,7 +805,7 @@ typedef struct {
 /* Buffer full method. This is only called when the output area is exactly
  * full.
  */
-static jboolean
+static boolean
 empty_output_buffer(j_compress_ptr cinfo)
 {
 	Dest *dest = (Dest *) cinfo->dest;

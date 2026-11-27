@@ -235,6 +235,15 @@ class TestArithmetic:
         im = -self.colour
         self.run_unary([im], my_abs)
 
+        im_char = pyvips.Image.new_from_array([[-128]]).cast("char")
+        assert im_char.abs()(0, 0)[0] == 127
+
+        im_short = pyvips.Image.new_from_array([[-32768]]).cast("short")
+        assert im_short.abs()(0, 0)[0] == 32767
+
+        im_int = pyvips.Image.new_from_array([[-2147483648]]).cast("int")
+        assert im_int.abs()(0, 0)[0] == 2147483647
+
     def test_lshift(self):
         def my_lshift(x):
             # python doesn't allow float << int
@@ -650,6 +659,9 @@ class TestArithmetic:
             assert pytest.approx(p1) == 0
             assert pytest.approx(p2) == 10
 
+        with pytest.raises(pyvips.error.Error, match="image region smaller than patch count"):
+            im.measure(1, 51)
+
     def test_find_trim(self):
         im = pyvips.Image.black(50, 60) + 100
         test = im.embed(10, 20, 200, 300, extend="white")
@@ -699,6 +711,12 @@ class TestArithmetic:
             assert_almost_equal_objects(columns(70, 0), [50 * 10])
 
             assert_almost_equal_objects(rows(0, 10), [50 * 10])
+
+        columns, rows = test.project(combine="max")
+        assert columns.max() == 10
+
+        columns, rows = test.project(combine="min")
+        assert columns.max() == 0
 
     def test_stats(self):
         im = pyvips.Image.black(50, 50)

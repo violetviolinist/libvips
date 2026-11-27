@@ -527,6 +527,27 @@ vips_foreign_load_jp2k_get_ycc(opj_image_t *image)
 	return ycc;
 }
 
+/* Predict the number of bands the decoded image will have.
+ */
+static int
+vips_foreign_load_jp2k_get_bands(opj_image_t *image)
+{
+	/* Only OpenJPEG >= 2.5.1 sets color_space early enough to detect palette
+	 * images.
+	 * https://github.com/uclouvain/openjpeg/commit/0f528e95788863608aa1772f5370659edf618793
+	 */
+	switch (image->color_space) {
+	case OPJ_CLRSPC_SRGB:
+	case OPJ_CLRSPC_SYCC:
+	case OPJ_CLRSPC_EYCC:
+		// numcomps can be 1 for palette images
+		return VIPS_MAX(3, image->numcomps);
+
+	default:
+		return image->numcomps;
+	}
+}
+
 static gboolean
 vips_foreign_load_jp2k_get_upsample(opj_image_t *image)
 {
@@ -565,7 +586,8 @@ vips_foreign_load_jp2k_set_header(VipsForeignLoadJp2k *jp2k, VipsImage *out)
 	 * are scaled by the page number.
 	 */
 	vips_image_init_fields(out,
-		jp2k->width, jp2k->height, jp2k->image->numcomps, format,
+		jp2k->width, jp2k->height,
+		vips_foreign_load_jp2k_get_bands(jp2k->image), format,
 		VIPS_CODING_NONE, interpretation, 1.0, 1.0);
 
 	/* openjpeg allows left and top of the coordinate grid to be
@@ -589,23 +611,28 @@ vips_foreign_load_jp2k_set_header(VipsForeignLoadJp2k *jp2k, VipsImage *out)
 	vips_image_set_int(out,
 		VIPS_META_BITS_PER_SAMPLE, jp2k->image->comps[0].prec);
 
+	/* Keep in sync with vips_foreign_load_jp2k_load().
+	 */
+	if (!jp2k->oneshot &&
+		(jp2k->info->tw != 1 || jp2k->info->th != 1)) {
+		vips_image_set_int(out, VIPS_META_TILE_WIDTH, jp2k->info->tdx);
+		vips_image_set_int(out, VIPS_META_TILE_HEIGHT, jp2k->info->tdy);
+	}
+
 	return 0;
 }
 
 /* Is an image a type we handle? We don't support various strange jp2k types.
  */
 static int
-vips_foreign_load_jp2k_check_supported(VipsForeignLoadJp2k *jp2k,
-	opj_image_t *image)
+vips_foreign_load_jp2k_check_supported(opj_image_t *image)
 {
-	VipsObjectClass *class = VIPS_OBJECT_GET_CLASS(jp2k);
-
 	if (image->numcomps > MAX_BANDS) {
-		vips_error(class->nickname, "%s", _("too many image bands"));
+		vips_error("jp2kload", "%s", _("too many image bands"));
 		return -1;
 	}
 	if (image->numcomps == 0) {
-		vips_error(class->nickname, "%s", _("no image components"));
+		vips_error("jp2kload", "%s", _("no image components"));
 		return -1;
 	}
 
@@ -621,15 +648,13 @@ vips_foreign_load_jp2k_check_supported(VipsForeignLoadJp2k *jp2k,
 			this->h * this->dy != first->h * first->dy ||
 			this->resno_decoded != first->resno_decoded ||
 			this->factor != first->factor) {
-			vips_error(class->nickname,
-				"%s", _("components differ in geometry"));
+			vips_error("jp2kload", "%s", _("components differ in geometry"));
 			return -1;
 		}
 
 		if (this->prec != first->prec ||
 			this->sgnd != first->sgnd) {
-			vips_error(class->nickname,
-				"%s", _("components differ in precision"));
+			vips_error("jp2kload", "%s", _("components differ in precision"));
 			return -1;
 		}
 	}
@@ -641,6 +666,7 @@ static int
 vips_foreign_load_jp2k_header(VipsForeignLoad *load)
 {
 	VipsForeignLoadJp2k *jp2k = (VipsForeignLoadJp2k *) load;
+	VipsObjectClass *class = VIPS_OBJECT_GET_CLASS(jp2k);
 
 #ifdef DEBUG
 	printf("vips_foreign_load_jp2k_header:\n");
@@ -665,7 +691,7 @@ vips_foreign_load_jp2k_header(VipsForeignLoad *load)
 	if (!(jp2k->info = opj_get_cstr_info(jp2k->codec)))
 		return -1;
 
-	if (vips_foreign_load_jp2k_check_supported(jp2k, jp2k->image))
+	if (vips_foreign_load_jp2k_check_supported(jp2k->image))
 		return -1;
 
 	/* If any dx/dy are not 1, we'll need to upsample components during
@@ -692,6 +718,14 @@ vips_foreign_load_jp2k_header(VipsForeignLoad *load)
 		VIPS_ROUND_UINT((double) first->x0 / jp2k->shrink);
 	jp2k->height = first->h -
 		VIPS_ROUND_UINT((double) first->y0 / jp2k->shrink);
+
+	if (jp2k->width <= 0 ||
+		jp2k->width >= VIPS_MAX_COORD ||
+		jp2k->height <= 0 ||
+		jp2k->height >= VIPS_MAX_COORD) {
+		vips_error(class->nickname, "%s", _("bad dimensions"));
+		return -1;
+	}
 
 #ifdef DEBUG
 	vips_foreign_load_jp2k_print(jp2k);
@@ -993,7 +1027,7 @@ vips_foreign_load_jp2k_generate_untiled(VipsRegion *out,
 	if (!opj_decode(jp2k->codec, jp2k->stream, jp2k->image))
 		return -1;
 
-	if (vips_foreign_load_jp2k_check_supported(jp2k, jp2k->image))
+	if (vips_foreign_load_jp2k_check_supported(jp2k->image))
 		return -1;
 
 	/* Tragically, jp2k allows the decoded image to not match the wrapper.
@@ -1089,7 +1123,7 @@ vips_foreign_load_jp2k_generate_tiled(VipsRegion *out,
 					jp2k->stream, jp2k->image, tile_index))
 				return -1;
 
-			if (vips_foreign_load_jp2k_check_supported(jp2k, jp2k->image))
+			if (vips_foreign_load_jp2k_check_supported(jp2k->image))
 				return -1;
 
 			/* Tragically, jp2k allows the decoded image to not match the
@@ -1180,6 +1214,8 @@ vips_foreign_load_jp2k_load(VipsForeignLoad *load)
 			return -1;
 	}
 	else {
+		/* Keep in sync with tile size in vips_foreign_load_jp2k_set_header().
+		 */
 		tile_width = jp2k->info->tdx;
 		tile_height = jp2k->info->tdy;
 		tiles_across = jp2k->info->tw;
@@ -1333,7 +1369,7 @@ typedef struct _VipsForeignLoadJp2kBuffer {
 
 	/* Load from a buffer.
 	 */
-	VipsArea *buf;
+	VipsBlob *blob;
 
 } VipsForeignLoadJp2kBuffer;
 
@@ -1348,11 +1384,9 @@ vips_foreign_load_jp2k_buffer_build(VipsObject *object)
 	VipsForeignLoadJp2k *jp2k = (VipsForeignLoadJp2k *) object;
 	VipsForeignLoadJp2kBuffer *buffer = (VipsForeignLoadJp2kBuffer *) object;
 
-	if (buffer->buf)
-		if (!(jp2k->source = vips_source_new_from_memory(
-				  VIPS_AREA(buffer->buf)->data,
-				  VIPS_AREA(buffer->buf)->length)))
-			return -1;
+	if (buffer->blob &&
+		!(jp2k->source = vips_source_new_from_blob(buffer->blob)))
+		return -1;
 
 	return VIPS_OBJECT_CLASS(vips_foreign_load_jp2k_buffer_parent_class)
 		->build(object);
@@ -1392,7 +1426,7 @@ vips_foreign_load_jp2k_buffer_class_init(
 		_("Buffer"),
 		_("Buffer to load from"),
 		VIPS_ARGUMENT_REQUIRED_INPUT,
-		G_STRUCT_OFFSET(VipsForeignLoadJp2kBuffer, buf),
+		G_STRUCT_OFFSET(VipsForeignLoadJp2kBuffer, blob),
 		VIPS_TYPE_BLOB);
 }
 
@@ -1507,6 +1541,22 @@ vips__foreign_load_jp2k_decompress_free(TileDecompress *decompress)
 	VIPS_UNREF(decompress->source);
 }
 
+gboolean
+vips__foreign_load_jp2k_can_load(void)
+{
+	VipsForeignLoadJp2kSourceClass *class =
+		g_type_class_peek(vips_foreign_load_jp2k_source_get_type());
+	VipsOperationClass *operation_class = VIPS_OPERATION_CLASS(class);
+
+	if (operation_class->flags & VIPS_OPERATION_BLOCKED) {
+		vips_error(VIPS_OBJECT_CLASS(operation_class)->nickname,
+			"%s", _("operation is blocked"));
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
 /* Called from tiff2vips to decode a jp2k-compressed tile.
  *
  * width/height is the tile size. If this is an edge tile, and smaller than
@@ -1521,12 +1571,6 @@ vips__foreign_load_jp2k_decompress(VipsImage *out,
 	size_t pel_size = VIPS_IMAGE_SIZEOF_PEL(out);
 	size_t line_size = pel_size * width;
 
-	TileDecompress decompress = { 0 };
-	opj_dparameters_t parameters;
-	gboolean upsample;
-	VipsPel *q;
-	int y;
-
 #ifdef DEBUG
 	printf("vips__foreign_load_jp2k_decompress: width = %d, height = %d, "
 		   "ycc_to_rgb = %d, from_length = %zd, to_length = %zd\n",
@@ -1537,7 +1581,10 @@ vips__foreign_load_jp2k_decompress(VipsImage *out,
 	 */
 	ycc_to_rgb = ycc_to_rgb && out->Bands == 3;
 
+	opj_dparameters_t parameters;
 	opj_set_default_decoder_parameters(&parameters);
+
+	TileDecompress decompress = { 0 };
 	decompress.codec = opj_create_decompress(OPJ_CODEC_J2K);
 	opj_set_info_handler(decompress.codec, info_callback, NULL);
 	opj_set_warning_handler(decompress.codec, warning_callback, NULL);
@@ -1554,8 +1601,17 @@ vips__foreign_load_jp2k_decompress(VipsImage *out,
 		return -1;
 	}
 
-	if (decompress.image->x1 > width ||
-		decompress.image->y1 > height ||
+	if (vips_foreign_load_jp2k_check_supported(decompress.image)) {
+		vips__foreign_load_jp2k_decompress_free(&decompress);
+		return -1;
+	}
+
+	if (width <= 0 || height <= 0 ||
+		decompress.image->x1 < decompress.image->x0 ||
+		decompress.image->y1 < decompress.image->y0 ||
+		decompress.image->x1 > (uint32_t) width ||
+		decompress.image->y1 > (uint32_t) height ||
+		decompress.image->numcomps != out->Bands ||
 		line_size * height > to_length) {
 		vips_error("jp2kload", "%s", ("bad dimensions"));
 		vips__foreign_load_jp2k_decompress_free(&decompress);
@@ -1570,21 +1626,26 @@ vips__foreign_load_jp2k_decompress(VipsImage *out,
 
 	/* Do any components need upsampling?
 	 */
-	upsample = vips_foreign_load_jp2k_get_upsample(decompress.image);
+	gboolean upsample = vips_foreign_load_jp2k_get_upsample(decompress.image);
 
 	/* Unpack hit pixels to buffer in vips layout.
 	 */
-	q = to;
-	for (y = 0; y < height; y++) {
+	const int image_width = decompress.image->x1 - decompress.image->x0;
+	const int image_height = decompress.image->y1 - decompress.image->y0;
+	VipsPel *q = to;
+	for (int y = 0; y < image_height; y++) {
+		q = (VipsPel *) to +
+			(decompress.image->y0 + y) * line_size +
+			decompress.image->x0 * pel_size;
+
 		vips_foreign_load_jp2k_pack(upsample,
-			decompress.image, out, q, 0, y, width);
+			decompress.image, out, q, 0, y, image_width);
 
 		if (ycc_to_rgb)
-			vips_foreign_load_jp2k_ycc_to_rgb(decompress.image, out, q, width);
+			vips_foreign_load_jp2k_ycc_to_rgb(decompress.image,
+				out, q, image_width);
 
-		vips_foreign_load_jp2k_ljust(decompress.image, out, q, width);
-
-		q += line_size;
+		vips_foreign_load_jp2k_ljust(decompress.image, out, q, image_width);
 	}
 
 	vips__foreign_load_jp2k_decompress_free(&decompress);
@@ -1594,14 +1655,20 @@ vips__foreign_load_jp2k_decompress(VipsImage *out,
 
 #else /*!HAVE_LIBOPENJP2*/
 
+gboolean
+vips__foreign_load_jp2k_can_load(void)
+{
+	vips_error("jp2k",
+		"%s", _("libvips built without JPEG2000 support"));
+	return FALSE;
+}
+
 int
 vips__foreign_load_jp2k_decompress(VipsImage *out,
 	int width, int height, gboolean ycc_to_rgb,
 	void *from, size_t from_length,
 	void *to, size_t to_length)
 {
-	vips_error("jp2k",
-		"%s", _("libvips built without JPEG2000 support"));
 	return -1;
 }
 

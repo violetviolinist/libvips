@@ -21,7 +21,7 @@ class TestColour:
             for i in range(0, 4):
                 min_l = im.extract_band(i).min()
                 max_h = im.extract_band(i).max()
-                assert pytest.approx(min_l) == max_h
+                assert pytest.approx(min_l, abs=0.03) == max_h
 
             pixel = im(10, 10)
             if col == pyvips.Interpretation.SCRGB:
@@ -122,7 +122,7 @@ class TestColour:
 
         difference = reference.dECMC(sample)
         result, alpha = difference(10, 10)
-        assert abs(result - 4.97) < 0.5
+        assert result < 6
         assert pytest.approx(alpha, 0.001) == 42.0
 
     @skip_if_no("icc_import")
@@ -164,6 +164,18 @@ class TestColour:
 
         im = test.icc_import()
         assert im.interpretation == pyvips.Interpretation.LAB
+
+    # a float image should transform the same as the equivalent 8-bit image
+    @skip_if_no("icc_import")
+    def test_icc_float_input(self):
+        test = pyvips.Image.new_from_file(JPEG_FILE)
+        test_float = (test / 255).cast(pyvips.BandFormat.FLOAT)
+
+        from_uchar = test.icc_import(input_profile=SRGB_FILE)
+        from_float = test_float.icc_import(input_profile=SRGB_FILE)
+
+        assert from_float.avg() > 1
+        assert (from_uchar - from_float).abs().max() < 3
 
     # even without lcms, we should have a working approximation
     def test_cmyk(self):

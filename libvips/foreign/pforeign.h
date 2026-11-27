@@ -39,6 +39,10 @@ extern "C" {
  */
 #define MAX_PNG_TEXT_CHUNKS 50
 
+/* Maximum data len of a JPEG marker.
+ */
+#define MAX_BYTES_IN_MARKER 65533
+
 int vips__foreign_update_metadata(VipsImage *in,
 	VipsForeignKeep keep);
 
@@ -119,6 +123,8 @@ extern const char *vips__rad_suffs[];
 
 extern const char *vips__jpeg_suffs[];
 
+extern const char *vips__qoi_suffs[];
+
 int vips__jpeg_write_target(VipsImage *in, VipsTarget *target,
 	int Q, const char *profile,
 	gboolean optimize_coding, gboolean progressive,
@@ -143,9 +149,9 @@ int vips__isjpeg_source(VipsSource *source);
 
 int vips__png_ispng_source(VipsSource *source);
 int vips__png_header_source(VipsSource *source, VipsImage *out,
-	gboolean unlimited);
+	int page, int n, gboolean unlimited);
 int vips__png_read_source(VipsSource *source, VipsImage *out,
-	VipsFailOn fail_on, gboolean unlimited);
+	int page, int n, VipsFailOn fail_on, gboolean unlimited);
 gboolean vips__png_isinterlaced_source(VipsSource *source);
 extern const char *vips__png_suffs[];
 
@@ -194,10 +200,12 @@ void vips__heif_image_print(struct heif_image *img);
 void vips__heif_error(struct heif_error *error);
 
 extern const char *vips__jp2k_suffs[];
+gboolean vips__foreign_load_jp2k_can_load(void);
 int vips__foreign_load_jp2k_decompress(VipsImage *out,
 	int width, int height, gboolean ycc_to_rgb,
 	void *from, size_t from_length,
 	void *to, size_t to_length);
+gboolean vips__foreign_save_jp2k_can_save(void);
 int vips__foreign_save_jp2k_compress(VipsRegion *region,
 	VipsRect *tile, VipsTarget *target,
 	int tile_width, int tile_height,

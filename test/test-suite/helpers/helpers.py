@@ -8,7 +8,9 @@ import pytest
 import pyvips
 
 IMAGES = os.path.join(os.path.dirname(__file__), os.pardir, 'images')
+FONTS = os.path.join(os.path.dirname(__file__), os.pardir, 'fonts')
 RAD_FILE = os.path.join(IMAGES, "sample.hdr")
+RAD_FILE_XYZ = os.path.join(IMAGES, "sample-xyz.hdr")
 JPEG_FILE = os.path.join(IMAGES, "sample.jpg")
 JPEG_FILE_XYB = os.path.join(IMAGES, "sample-xyb.jpg")
 TRUNCATED_FILE = os.path.join(IMAGES, "truncated.jpg")
@@ -23,6 +25,8 @@ TIF4_FILE = os.path.join(IMAGES, "4bit.tif")
 TIF_OJPEG_TILE_FILE = os.path.join(IMAGES, "ojpeg-tile.tif")
 TIF_OJPEG_STRIP_FILE = os.path.join(IMAGES, "ojpeg-strip.tif")
 TIF_SUBSAMPLED_FILE = os.path.join(IMAGES, "subsampled.tif")
+TIF_COMPLEX_IEEE = os.path.join(IMAGES, "complex-ieee.tif")
+TIF_JP2K_OFFSET_TILE_FILE = os.path.join(IMAGES, "jp2k-offset-tile.tif")
 OME_FILE = os.path.join(IMAGES, "multi-channel-z-series.ome.tif")
 ANALYZE_FILE = os.path.join(IMAGES, "t00740_tr1_segm.hdr")
 GIF_FILE = os.path.join(IMAGES, "cramps.gif")
@@ -33,10 +37,12 @@ EXR_FILE = os.path.join(IMAGES, "sample.exr")
 FITS_FILE = os.path.join(IMAGES, "WFPC2u5780205r_c0fx.fits")
 OPENSLIDE_FILE = os.path.join(IMAGES, "CMU-1-Small-Region.svs")
 PDF_FILE = os.path.join(IMAGES, "ISO_12233-reschart.pdf")
+PDF_PAGE_BOX_FILE = os.path.join(IMAGES, "page-box.pdf")
 CMYK_PDF_FILE = os.path.join(IMAGES, "cmyktest.pdf")
 SVG_FILE = os.path.join(IMAGES, "logo.svg")
 SVGZ_FILE = os.path.join(IMAGES, "logo.svgz")
 SVG_GZ_FILE = os.path.join(IMAGES, "logo.svg.gz")
+TRUNCATED_SVGZ_FILE = os.path.join(IMAGES, "truncated.svgz")
 GIF_ANIM_FILE = os.path.join(IMAGES, "cogs.gif")
 GIF_ANIM_FILE_INVALID = os.path.join(IMAGES, "invalid_multiframe.gif")
 GIF_ANIM_EXPECTED_PNG_FILE = os.path.join(IMAGES, "cogs.png")
@@ -44,6 +50,13 @@ GIF_ANIM_DISPOSE_BACKGROUND_FILE = os.path.join(IMAGES, "dispose-background.gif"
 GIF_ANIM_DISPOSE_BACKGROUND_EXPECTED_PNG_FILE = os.path.join(IMAGES, "dispose-background.png")
 GIF_ANIM_DISPOSE_PREVIOUS_FILE = os.path.join(IMAGES, "dispose-previous.gif")
 GIF_ANIM_DISPOSE_PREVIOUS_EXPECTED_PNG_FILE = os.path.join(IMAGES, "dispose-previous.png")
+APNG_ANIM_FILE = os.path.join(IMAGES, "cogs-apng.png")
+APNG_DISPOSE_BACKGROUND_FILE = os.path.join(IMAGES, "apng-dispose-background.png")
+APNG_DISPOSE_PREVIOUS_FILE = os.path.join(IMAGES, "apng-dispose-previous.png")
+APNG_BLEND_OVER_FILE = os.path.join(IMAGES, "apng-blend-over.png")
+APNG_HIDDEN_FRAME_FILE = os.path.join(IMAGES, "apng-hidden-frame.png")
+APNG_OPAQUE_FILE = os.path.join(IMAGES, "apng-opaque.png")
+APNG_16BIT_FILE = os.path.join(IMAGES, "apng-16bit.png")
 DICOM_FILE = os.path.join(IMAGES, "dicom_test_image.dcm")
 BMP_FILE = os.path.join(IMAGES, "MARBLES.BMP")
 NIFTI_FILE = os.path.join(IMAGES, "avg152T1_LR_nifti.nii.gz")
@@ -56,6 +69,8 @@ AVIF_FILE_HUGE = os.path.join(IMAGES, "17000x17000.avif")
 HEIC_FILE = os.path.join(IMAGES, "heic-orientation-6.heic")
 RGBA_FILE = os.path.join(IMAGES, "rgba.png")
 RGBA_CORRECT_FILE = os.path.join(IMAGES, "rgba-correct.ppm")
+QOI_FILE = os.path.join(IMAGES, "sample.qoi")
+QOI_RGBA_FILE = os.path.join(IMAGES, "rgba.qoi")
 MOSAIC_FILES = [os.path.join(IMAGES, "cd1.1.jpg"), os.path.join(IMAGES, "cd1.2.jpg"),
                 os.path.join(IMAGES, "cd2.1.jpg"), os.path.join(IMAGES, "cd2.2.jpg"),
                 os.path.join(IMAGES, "cd3.1.jpg"), os.path.join(IMAGES, "cd3.2.jpg"),
@@ -68,6 +83,10 @@ MOSAIC_VERTICAL_MARKS = [[388, 44], [364, 346],
                          [384, 17], [385, 629],
                          [527, 42], [503, 959]]
 JP2K_FILE = os.path.join(IMAGES, "world.jp2")
+JP2K_PALETTE_FILE = os.path.join(IMAGES, "palette.jp2") # https://github.com/libvips/libvips/pull/5136
+UHDR_FILE = os.path.join(IMAGES, "ultra-hdr.jpg")
+TYPE_LIGHT_SANS_FONT = os.path.join(FONTS, "TypeLightSans.ttf") # CC0 https://ggbot.itch.io/ggbotnet-fonts-cc0
+UHDR_ODD_DIMENSIONS_FILE = os.path.join(IMAGES, "gainmap-odd-dimensions.jpg")
 
 unsigned_formats = ["uchar", "ushort", "uint"]
 signed_formats = ["char", "short", "int"]
@@ -78,7 +97,7 @@ noncomplex_formats = int_formats + float_formats
 all_formats = int_formats + float_formats + complex_formats
 
 colour_colourspaces = ["xyz", "lab", "lch", "cmc", "labs", "scrgb",
-                       "hsv", "srgb", "yxy"]
+                       "hsv", "srgb", "yxy", "oklab", "oklch"]
 cmyk_colourspaces = ["cmyk"]
 coded_colourspaces = ["labq"]
 mono_colourspaces = ["b-w"]
@@ -163,6 +182,20 @@ def skip_if_no(operation_name):
                         reason='no {}, skipping test'.format(operation_name))
 
 
+def have_apng():
+    if not have("pngload"):
+        return False
+    try:
+        im = pyvips.Image.pngload(APNG_ANIM_FILE, n=-1)
+        return im.get_typeof("n-pages") != 0 and im.get("n-pages") > 1
+    except Exception:
+        return False
+
+
+skip_if_no_apng = pytest.mark.skipif(not have_apng(),
+                        reason='no APNG support, skipping test')
+
+
 # run a 2-ary function on two things -- loop over elements pairwise if the
 # things are lists
 def run_fn2(fn, x, y):
@@ -237,3 +270,77 @@ def run_image2(message, left, right, fn):
              lambda x, y: run_fn2(fn, x, y))
     run_cmp2(message, left, right, 10, 10,
              lambda x, y: run_fn2(fn, x, y))
+
+
+def make_cicp_image(r, g, b, primaries=1, transfer=1, mc=0, fmt="uchar",
+                    width=1, height=1):
+    """Create a CICP-tagged image with given pixel values."""
+
+    if fmt == "uchar":
+        im = (pyvips.Image.black(width, height, bands=3) +
+              [r, g, b]).cast("uchar")
+    elif fmt == "ushort":
+        im = (pyvips.Image.black(width, height, bands=3) +
+              [r, g, b]).cast("ushort")
+    else:
+        raise ValueError(f"unsupported format: {fmt}")
+
+    im = im.copy(interpretation="rgb16" if fmt == "ushort" else "srgb")
+    im.set_type(pyvips.GValue.gint_type, "cicp-colour-primaries", primaries)
+    im.set_type(
+        pyvips.GValue.gint_type, "cicp-transfer-characteristics", transfer
+    )
+    im.set_type(pyvips.GValue.gint_type, "cicp-matrix-coefficients", mc)
+    im.set_type(pyvips.GValue.gint_type, "cicp-full-range-flag", 1)
+
+    return im
+
+
+def add_clli(im, max_content_light_level=1624,
+             max_frame_average_light_level=182):
+    im.set_type(
+        pyvips.GValue.gint_type,
+        "clli-max-content-light-level",
+        max_content_light_level
+    )
+    im.set_type(
+        pyvips.GValue.gint_type,
+        "clli-max-frame-average-light-level",
+        max_frame_average_light_level
+    )
+
+    return im
+
+
+def set_cicp(im, primaries, transfer, mc=0, full_range=1):
+    for name, value in [("colour-primaries", primaries),
+                        ("transfer-characteristics", transfer),
+                        ("matrix-coefficients", mc),
+                        ("full-range-flag", full_range)]:
+        im.set_type(pyvips.GValue.gint_type, f"cicp-{name}", value)
+
+    return im
+
+
+def is_hdr(image):
+    return image.get_typeof("cicp-transfer-characteristics") or \
+        image.get_typeof("gainmap-hdr-capacity-min")
+
+
+def to_scRGB(image):
+    if image.get_typeof("cicp-transfer-characteristics"):
+        return image.CICP2scRGB()
+    elif image.get_typeof("gainmap-hdr-capacity-min"):
+        return image.UHDR2scRGB()
+    else:
+        return image.colourspace("scrgb")
+
+
+def skip_if_no_CICP_PNG():
+    cicp_image = make_cicp_image(1,0, 1.0, 1.0, fmt="ushort")
+    buffer = cicp_image.pngsave_buffer()
+    image = pyvips.Image.pngload_buffer(buffer)
+    has_cicp = image.get_typeof("cicp-transfer-characteristics") != 0
+
+    return pytest.mark.skipif(not has_cicp,
+                              reason="available libpng does not support CICP")

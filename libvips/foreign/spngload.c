@@ -151,6 +151,9 @@ vips_foreign_load_png_get_flags(VipsForeignLoad *load)
 {
 	VipsForeignLoadPng *png = (VipsForeignLoadPng *) load;
 
+	if (!png->source)
+		return 0;
+
 	return vips_foreign_load_png_get_flags_source(png->source);
 }
 
@@ -686,6 +689,7 @@ vips_foreign_load_png_class_init(VipsForeignLoadPngClass *class)
 static void
 vips_foreign_load_png_init(VipsForeignLoadPng *png)
 {
+	png->unlimited = vips_unlimited_get();
 }
 
 typedef struct _VipsForeignLoadPngSource {
@@ -860,9 +864,7 @@ vips_foreign_load_png_buffer_build(VipsObject *object)
 	VipsForeignLoadPngBuffer *buffer = (VipsForeignLoadPngBuffer *) object;
 
 	if (buffer->blob &&
-		!(png->source = vips_source_new_from_memory(
-			  VIPS_AREA(buffer->blob)->data,
-			  VIPS_AREA(buffer->blob)->length)))
+		!(png->source = vips_source_new_from_blob(buffer->blob)))
 		return -1;
 
 	return VIPS_OBJECT_CLASS(vips_foreign_load_png_buffer_parent_class)

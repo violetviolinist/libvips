@@ -178,6 +178,32 @@ extern "C" {
  */
 #define VIPS_META_CONCURRENCY "concurrency"
 
+/**
+ * VIPS_META_TILE_WIDTH
+ *
+ * If set, the width of the tiles for this image.
+ */
+#define VIPS_META_TILE_WIDTH "tile-width"
+
+/**
+ * VIPS_META_TILE_HEIGHT
+ *
+ * If set, the height of the tiles for this image.
+ */
+#define VIPS_META_TILE_HEIGHT "tile-height"
+
+#define VIPS_META_CICP_COLOUR_PRIMARIES "cicp-colour-primaries"
+
+#define VIPS_META_CICP_TRANSFER_CHARACTERISTICS "cicp-transfer-characteristics"
+
+#define VIPS_META_CICP_MATRIX_COEFFICIENTS "cicp-matrix-coefficients"
+
+#define VIPS_META_CICP_FULL_RANGE_FLAG "cicp-full-range-flag"
+
+#define VIPS_META_CLLI_MAX_CONTENT_LIGHT_LEVEL "clli-max-content-light-level"
+
+#define VIPS_META_CLLI_MAX_FRAME_AVERAGE_LIGHT_LEVEL "clli-max-frame-average-light-level"
+
 VIPS_API
 guint64 vips_format_sizeof(VipsBandFormat format);
 VIPS_API
@@ -185,6 +211,8 @@ guint64 vips_format_sizeof_unsafe(VipsBandFormat format);
 
 VIPS_API
 double vips_interpretation_max_alpha(VipsInterpretation interpretation);
+VIPS_API
+int vips_interpretation_bands(VipsInterpretation interpretation);
 
 VIPS_API
 int vips_image_get_width(const VipsImage *image);
@@ -225,6 +253,8 @@ int vips_image_get_page_height(VipsImage *image);
 VIPS_API
 int vips_image_get_n_pages(VipsImage *image);
 VIPS_API
+int vips_image_get_loop(VipsImage *image);
+VIPS_API
 int vips_image_get_n_subifds(VipsImage *image);
 VIPS_API
 int vips_image_get_orientation(VipsImage *image);
@@ -232,6 +262,12 @@ VIPS_API
 gboolean vips_image_get_orientation_swap(VipsImage *image);
 VIPS_API
 int vips_image_get_concurrency(VipsImage *image, int default_concurrency);
+VIPS_API
+int vips_image_get_tile_width(VipsImage *image);
+VIPS_API
+int vips_image_get_tile_height(VipsImage *image);
+VIPS_API
+VipsImage *vips_image_get_gainmap(VipsImage *image);
 VIPS_API
 const void *vips_image_get_data(VipsImage *image);
 
@@ -277,6 +313,9 @@ void vips_image_set_blob_copy(VipsImage *image,
 VIPS_API
 int vips_image_get_blob(const VipsImage *image,
 	const char *name, const void **data, size_t *length);
+VIPS_API
+int vips_image_get_blob_value(const VipsImage *image,
+	const char *name, VipsBlob **blob);
 
 VIPS_API
 int vips_image_get_int(const VipsImage *image, const char *name, int *out);

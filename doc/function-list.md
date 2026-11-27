@@ -40,6 +40,7 @@ API docs each function links to for more details.
 
 | Operator | Description | C functions |
 | -------- | ----------- | ----------- |
+| `CICP2scRGB` | Transform cicp to scrgb | [method@Image.CICP2scRGB] |
 | `CMC2LCh` | Transform lch to cmc | [method@Image.CMC2LCh] |
 | `CMYK2XYZ` | Transform cmyk to xyz | [method@Image.CMYK2XYZ] |
 | `HSV2sRGB` | Transform hsv to srgb | [method@Image.HSV2sRGB] |
@@ -54,8 +55,13 @@ API docs each function links to for more details.
 | `LabQ2sRGB` | Convert a labq image to srgb | [method@Image.LabQ2sRGB] |
 | `LabS2Lab` | Transform signed short lab to float | [method@Image.LabS2Lab] |
 | `LabS2LabQ` | Transform short lab to labq coding | [method@Image.LabS2LabQ] |
+| `Oklab2Oklch` | Transform oklab to oklch | [method@Image.Oklab2Oklch] |
+| `Oklab2XYZ` | Transform oklab to xyz | [method@Image.Oklab2XYZ] |
+| `Oklch2Oklab` | Transform oklch to oklab | [method@Image.Oklch2Oklab] |
+| `UHDR2scRGB` | Transform uhdr to scrgb | [method@Image.UHDR2scRGB] |
 | `XYZ2CMYK` | Transform xyz to cmyk | [method@Image.XYZ2CMYK] |
 | `XYZ2Lab` | Transform xyz to lab | [method@Image.XYZ2Lab] |
+| `XYZ2Oklab` | Transform xyz to oklab | [method@Image.XYZ2Oklab] |
 | `XYZ2Yxy` | Transform xyz to yxy | [method@Image.XYZ2Yxy] |
 | `XYZ2scRGB` | Transform xyz to scrgb | [method@Image.XYZ2scRGB] |
 | `Yxy2XYZ` | Transform yxy to xyz | [method@Image.Yxy2XYZ] |
@@ -106,6 +112,9 @@ API docs each function links to for more details.
 | `dE00` | Calculate de00 | [method@Image.dE00] |
 | `dE76` | Calculate de76 | [method@Image.dE76] |
 | `dECMC` | Calculate decmc | [method@Image.dECMC] |
+| `dcrawload` | Load raw camera files | [ctor@Image.dcrawload] |
+| `dcrawload_buffer` | Load raw camera files | [ctor@Image.dcrawload_buffer] |
+| `dcrawload_source` | Load raw camera files | [ctor@Image.dcrawload_source] |
 | `deviate` | Find image standard deviation | [method@Image.deviate] |
 | `divide` | Divide two images | [method@Image.divide] |
 | `draw_circle` | Draw a circle on an image | [method@Image.draw_circle], [method@Image.draw_circle1] |
@@ -188,10 +197,10 @@ API docs each function links to for more details.
 | `jpegload` | Load jpeg from file | [ctor@Image.jpegload] |
 | `jpegload_buffer` | Load jpeg from buffer | [ctor@Image.jpegload_buffer] |
 | `jpegload_source` | Load image from jpeg source | [ctor@Image.jpegload_source] |
-| `jpegsave` | Save image to jpeg file | [method@Image.jpegsave] |
-| `jpegsave_buffer` | Save image to jpeg buffer | [method@Image.jpegsave_buffer] |
+| `jpegsave` | Save as jpeg | [method@Image.jpegsave] |
+| `jpegsave_buffer` | Save as jpeg | [method@Image.jpegsave_buffer] |
 | `jpegsave_mime` | Save image to jpeg mime | [method@Image.jpegsave_mime] |
-| `jpegsave_target` | Save image to jpeg target | [method@Image.jpegsave_target] |
+| `jpegsave_target` | Save as jpeg | [method@Image.jpegsave_target] |
 | `jxlload` | Load jpeg-xl image | [ctor@Image.jxlload] |
 | `jxlload_buffer` | Load jpeg-xl image | [ctor@Image.jxlload_buffer] |
 | `jxlload_source` | Load jpeg-xl image | [ctor@Image.jxlload_source] |
@@ -204,6 +213,7 @@ API docs each function links to for more details.
 | `logmat` | Make a laplacian of gaussian image | [ctor@Image.logmat] |
 | `magickload` | Load file with imagemagick | [ctor@Image.magickload] |
 | `magickload_buffer` | Load buffer with imagemagick | [ctor@Image.magickload_buffer] |
+| `magickload_source` | Load source with imagemagick | [ctor@Image.magickload_source] |
 | `magicksave` | Save file with imagemagick | [method@Image.magicksave] |
 | `magicksave_buffer` | Save image to magick buffer | [method@Image.magicksave_buffer] |
 | `mapim` | Resample with a map image | [method@Image.mapim] |
@@ -251,6 +261,7 @@ API docs each function links to for more details.
 | `pdfload_buffer` | Load pdf from buffer | [ctor@Image.pdfload_buffer] |
 | `pdfload_source` | Load pdf from source | [ctor@Image.pdfload_source] |
 | `percent` | Find threshold for percent of pixels | [method@Image.percent] |
+| `percent_lum` | Find threshold for percent of pixels by bt.709 luminance | [method@Image.percent_lum] |
 | `perlin` | Make a perlin noise image | [ctor@Image.perlin] |
 | `phasecor` | Calculate phase correlation | [method@Image.phasecor] |
 | `pngload` | Load png from file | [ctor@Image.pngload] |
@@ -269,6 +280,12 @@ API docs each function links to for more details.
 | `profile` | Find image profiles | [method@Image.profile] |
 | `profile_load` | Load named icc profile | [ctor@Blob.profile_load] |
 | `project` | Find image projections | [method@Image.project] |
+| `qoiload` | Load qoi from file | [ctor@Image.qoiload] |
+| `qoiload_buffer` | Load qoi from buffer | [ctor@Image.qoiload_buffer] |
+| `qoiload_source` | Load qoi from source | [ctor@Image.qoiload_source] |
+| `qoisave` | Save image to file as qoi | [method@Image.qoisave] |
+| `qoisave_buffer` | Save image to buffer as qoi | [method@Image.qoisave_buffer] |
+| `qoisave_target` | Save image to target as qoi | [method@Image.qoisave_target] |
 | `quadratic` | Resample an image with a quadratic transform | [method@Image.quadratic] |
 | `rad2float` | Unpack radiance coding to float rgb | [method@Image.rad2float] |
 | `radload` | Load a radiance image from a file | [ctor@Image.radload] |
@@ -300,6 +317,7 @@ API docs each function links to for more details.
 | `sRGB2HSV` | Transform srgb to hsv | [method@Image.sRGB2HSV] |
 | `sRGB2scRGB` | Convert an srgb image to scrgb | [method@Image.sRGB2scRGB] |
 | `scRGB2BW` | Convert scrgb to bw | [method@Image.scRGB2BW] |
+| `scRGB2CICP` | Transform scrgb to cicp | [method@Image.scRGB2CICP] |
 | `scRGB2XYZ` | Transform scrgb to xyz | [method@Image.scRGB2XYZ] |
 | `scRGB2sRGB` | Convert scrgb to srgb | [method@Image.scRGB2sRGB] |
 | `scale` | Scale an image to uchar | [method@Image.scale] |
@@ -341,6 +359,12 @@ API docs each function links to for more details.
 | `tilecache` | Cache an image as a set of tiles | [method@Image.tilecache] |
 | `tonelut` | Build a look-up table | [ctor@Image.tonelut] |
 | `transpose3d` | Transpose3d an image | [method@Image.transpose3d] |
+| `uhdrload` | Load a uhdr image | [ctor@Image.uhdrload] |
+| `uhdrload_buffer` | Load a uhdr image | [ctor@Image.uhdrload_buffer] |
+| `uhdrload_source` | Load a uhdr image | [ctor@Image.uhdrload_source] |
+| `uhdrsave` | Save image in ultrahdr format | [method@Image.uhdrsave] |
+| `uhdrsave_buffer` | Save image in ultrahdr format | [method@Image.uhdrsave_buffer] |
+| `uhdrsave_target` | Save image in ultrahdr format | [method@Image.uhdrsave_target] |
 | `unpremultiply` | Unpremultiply image alpha | [method@Image.unpremultiply] |
 | `vipsload` | Load vips from file | [ctor@Image.vipsload] |
 | `vipsload_source` | Load vips from source | [ctor@Image.vipsload_source] |

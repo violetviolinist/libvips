@@ -20,6 +20,8 @@
  * 	- fix up vips_image_dump(), it was still using ints not enums
  * 10/12/19
  * 	- add vips_image_new_from_source / vips_image_write_to_target()
+ * 2/9/26
+ *	- add vips_image_copy_draw()
  */
 
 /*
@@ -149,6 +151,7 @@
  * VipsAccess:
  * @VIPS_ACCESS_RANDOM: can read anywhere
  * @VIPS_ACCESS_SEQUENTIAL: top-to-bottom reading only, but with a small buffer
+ * @VIPS_ACCESS_SEQUENTIAL_UNBUFFERED: deprecated, use [enum@Vips.Access.SEQUENTIAL] instead
  *
  * The type of access an operation has to supply. See [method@Image.tilecache]
  * and [class@Foreign].
@@ -205,6 +208,8 @@
  * @VIPS_INTERPRETATION_FOURIER: image is in fourier space
  * @VIPS_INTERPRETATION_XYZ: the first three bands are CIE XYZ
  * @VIPS_INTERPRETATION_LAB: pixels are in CIE Lab space
+ * @VIPS_INTERPRETATION_OKLAB: pixels are in Oklab colourspace
+ * @VIPS_INTERPRETATION_OKLCH: pixels are in Oklch colourspace
  * @VIPS_INTERPRETATION_CMYK: the first four bands are in CMYK space
  * @VIPS_INTERPRETATION_LABQ: implies [enum@Vips.Coding.LABQ]
  * @VIPS_INTERPRETATION_RGB: generic RGB space
@@ -615,8 +620,7 @@ vips_image_summary(VipsObject *object, VipsBuf *buf)
 	if (vips_image_get_coding(image) == VIPS_CODING_NONE) {
 		vips_buf_appendf(buf,
 			g_dngettext(GETTEXT_PACKAGE,
-				" %s, %d band, %s",
-				" %s, %d bands, %s",
+				" %s, %d band, %s", " %s, %d bands, %s",
 				vips_image_get_bands(image)),
 			vips_enum_nick(VIPS_TYPE_BAND_FORMAT, vips_image_get_format(image)),
 			vips_image_get_bands(image),
@@ -625,8 +629,7 @@ vips_image_summary(VipsObject *object, VipsBuf *buf)
 	}
 	else {
 		vips_buf_appendf(buf, ", %s",
-			vips_enum_nick(VIPS_TYPE_CODING,
-				vips_image_get_coding(image)));
+			vips_enum_nick(VIPS_TYPE_CODING, vips_image_get_coding(image)));
 	}
 
 	if (vips_image_get_typeof(image, VIPS_META_LOADER) &&
@@ -656,43 +659,86 @@ static void
 vips_image_sanity(VipsObject *object, VipsBuf *buf)
 {
 	VipsImage *image = VIPS_IMAGE(object);
+	guint64 es, ps, ls, sizeof_image;
 
-	/* All 0 means im has been inited but never used.
-	 */
-	if (image->Xsize != 0 ||
-		image->Ysize != 0 ||
-		image->Bands != 0) {
-		if (image->Xsize <= 0 ||
-			image->Ysize <= 0 ||
-			image->Bands <= 0)
-			vips_buf_appends(buf, "bad dimensions\n");
-		if (image->BandFmt < -1 ||
-			image->BandFmt > VIPS_FORMAT_DPCOMPLEX ||
-			(image->Coding != -1 &&
-				image->Coding != VIPS_CODING_NONE &&
-				image->Coding != VIPS_CODING_LABQ &&
-				image->Coding != VIPS_CODING_RAD) ||
-			image->Type >= VIPS_INTERPRETATION_LAST ||
-			image->dtype > VIPS_IMAGE_PARTIAL ||
-			image->dhint > VIPS_DEMAND_STYLE_ANY)
-			vips_buf_appends(buf, "bad enum\n");
-		if (image->Xres < 0 ||
-			image->Yres < 0)
-			vips_buf_appends(buf, "bad resolution\n");
+	if (image->Xsize <= 0 ||
+		image->Ysize <= 0 ||
+		image->Bands <= 0)
+		vips_buf_appends(buf, "bad dimensions\n");
+	if (image->Xsize > VIPS_MAX_COORD ||
+		image->Ysize > VIPS_MAX_COORD ||
+		image->Bands > VIPS_MAX_COORD)
+		vips_buf_appends(buf, "bad dimensions\n");
+	if (image->BandFmt < -1 ||
+		image->BandFmt > VIPS_FORMAT_DPCOMPLEX ||
+		image->Type >= VIPS_INTERPRETATION_LAST ||
+		image->dtype > VIPS_IMAGE_PARTIAL ||
+		image->dhint > VIPS_DEMAND_STYLE_ANY)
+		vips_buf_appends(buf, "bad enum\n");
+	if (image->Xres < 0 ||
+		image->Yres < 0)
+		vips_buf_appends(buf, "bad resolution\n");
+
+	switch (image->Coding) {
+	case VIPS_CODING_NONE:
+		break;
+
+	case VIPS_CODING_LABQ:
+		// we've used LAB and LABQ interpretation for LABQ coding
+		if (image->BandFmt != VIPS_FORMAT_UCHAR ||
+			image->Bands != 4 ||
+			(image->Type != VIPS_INTERPRETATION_LABQ &&
+			 image->Type != VIPS_INTERPRETATION_LAB))
+			vips_buf_appends(buf, "bad labq format\n");
+		break;
+
+	case VIPS_CODING_RAD:
+		if (image->BandFmt != VIPS_FORMAT_UCHAR ||
+			image->Bands != 4 ||
+			(image->Type != VIPS_INTERPRETATION_scRGB &&
+			 image->Type != VIPS_INTERPRETATION_XYZ))
+			vips_buf_appends(buf, "bad rad format\n");
+		break;
+
+	default:
+		vips_buf_appends(buf, "bad coding\n");
 	}
 
-	/* Must lock around inter-image links.
+	es = VIPS_IMAGE_SIZEOF_ELEMENT(image);
+
+	/* Guard for `es * bands * width * height <= UINT64_MAX`, i.e. check
+	 * whether the VIPS_IMAGE_SIZEOF_PEL(), VIPS_IMAGE_SIZEOF_LINE()
+	 * and VIPS_IMAGE_SIZEOF_IMAGE() macros can be safely used.
+	 *
+	 * A scanline (i.e. `es * bands * width`) has to fit in INT_MAX.
+	 *
+	 * Also ensure that vips_tracked_malloc(VIPS_IMAGE_SIZEOF_IMAGE(image))
+	 * can be called safely for setbuf types.
 	 */
-	g_mutex_lock(&vips__global_lock);
+	if (!g_uint64_checked_mul(&ps, es, image->Bands) ||
+		!g_uint64_checked_mul(&ls, ps, image->Xsize) ||
+		ls >= INT_MAX ||
+		!g_uint64_checked_mul(&sizeof_image, ls, image->Ysize) ||
+		(image->dtype == VIPS_IMAGE_SETBUF &&
+			sizeof_image > G_MAXSIZE - 16))
+		vips_buf_appends(buf, "dimension overflow\n");
 
-	if (vips_slist_map2(image->upstream,
-			(VipsSListMap2Fn) vips_image_sanity_upstream, image, NULL))
-		vips_buf_appends(buf, "upstream broken\n");
-	if (vips_slist_map2(image->downstream,
-			(VipsSListMap2Fn) vips_image_sanity_downstream, image, NULL))
-		vips_buf_appends(buf, "downstream broken\n");
+	/* These checks are expensive -- only do in leakcheck mode.
+	 */
+	if (vips__leak) {
+		/* Must lock around inter-image links.
+		 */
+		g_mutex_lock(&vips__global_lock);
 
-	g_mutex_unlock(&vips__global_lock);
+		if (vips_slist_map2(image->upstream,
+				(VipsSListMap2Fn) vips_image_sanity_upstream, image, NULL))
+			vips_buf_appends(buf, "upstream broken\n");
+		if (vips_slist_map2(image->downstream,
+				(VipsSListMap2Fn) vips_image_sanity_downstream, image, NULL))
+			vips_buf_appends(buf, "downstream broken\n");
+
+		g_mutex_unlock(&vips__global_lock);
+	}
 
 	VIPS_OBJECT_CLASS(vips_image_parent_class)->sanity(object, buf);
 }
@@ -832,9 +878,6 @@ vips_image_build(VipsObject *object)
 	 */
 	switch (mode[0]) {
 	case 'v':
-		/* Used by 'r' for native open of vips, see below. Also by
-		 * vips_image_rewind_output().
-		 */
 		if (vips_image_open_input(image))
 			return -1;
 
@@ -857,8 +900,7 @@ vips_image_build(VipsObject *object)
 				/* Open the image in t, then byteswap to this
 				 * image.
 				 */
-				if (!(t = vips_image_new_mode(filename,
-						  "v")))
+				if (!(t = vips_image_new_mode(filename, "v")))
 					return -1;
 
 				if (vips_byteswap(t, &t2, NULL)) {
@@ -918,9 +960,8 @@ vips_image_build(VipsObject *object)
 			image->dtype = VIPS_IMAGE_OPENOUT;
 		else {
 			image->dtype = VIPS_IMAGE_PARTIAL;
-			g_signal_connect(image, "written",
-				G_CALLBACK(vips_image_save_cb),
-				NULL);
+			g_signal_connect(image,
+				"written", G_CALLBACK(vips_image_save_cb), NULL);
 		}
 	} break;
 
@@ -954,21 +995,18 @@ vips_image_build(VipsObject *object)
 
 		/* Very common, so a special message.
 		 */
-		sizeof_image = VIPS_IMAGE_SIZEOF_IMAGE(image) +
-			image->sizeof_header;
-		if (image->file_length < sizeof_image) {
+		sizeof_image = VIPS_IMAGE_SIZEOF_IMAGE(image);
+		if (image->file_length - image->sizeof_header < sizeof_image) {
 			vips_error("VipsImage",
-				_("unable to open \"%s\", file too short"),
-				image->filename);
+				_("unable to open \"%s\", file too short"), image->filename);
 			return -1;
 		}
 
 		/* Just weird. Only print a warning for this, since we should
 		 * still be able to process it without coredumps.
 		 */
-		if (image->file_length > sizeof_image)
-			g_warning("%s is longer than expected",
-				image->filename);
+		if (image->file_length - image->sizeof_header > sizeof_image)
+			g_warning("%s is longer than expected", image->filename);
 		break;
 
 	case 'm':
@@ -986,7 +1024,6 @@ vips_image_build(VipsObject *object)
 
 	default:
 		vips_error("VipsImage", _("bad mode \"%s\""), mode);
-
 		return -1;
 	}
 
@@ -1516,16 +1553,17 @@ vips_image_preeval(VipsImage *image)
 	if (image->progress_signal) {
 		VIPS_DEBUG_MSG("vips_image_preeval: %p\n", image);
 
-		g_assert(vips_object_sanity(
-			VIPS_OBJECT(image->progress_signal)));
+		g_assert(vips_object_sanity(VIPS_OBJECT(image->progress_signal)));
 
 		(void) vips_progress_add(image);
 
+#ifdef ENABLE_DEPRECATED
 		/* For vips7 compat, we also have to make sure ->time on the
 		 * image that was originally marked with
 		 * vips_image_set_progress() is valid.
 		 */
 		(void) vips_progress_add(image->progress_signal);
+#endif
 
 		if (!vips_image_get_typeof(image, "hide-progress"))
 			g_signal_emit(image->progress_signal,
@@ -1543,22 +1581,22 @@ vips_image_eval(VipsImage *image, guint64 processed)
 		image->time) {
 		VIPS_DEBUG_MSG("vips_image_eval: %p\n", image);
 
-		g_assert(vips_object_sanity(
-			VIPS_OBJECT(image->progress_signal)));
+		g_assert(vips_object_sanity(VIPS_OBJECT(image->progress_signal)));
 
 		vips_progress_update(image->time, processed);
 
+#ifdef ENABLE_DEPRECATED
 		/* For vips7 compat, update the ->time on the signalling image
 		 * too, even though it may have a different width/height to
 		 * the image we are actually generating.
 		 */
 		if (image->progress_signal->time != image->time)
 			vips_progress_update(image->progress_signal->time, processed);
+#endif
 
 		if (!vips_image_get_typeof(image, "hide-progress"))
 			g_signal_emit(image->progress_signal,
-				vips_image_signals[SIG_EVAL], 0,
-				image->time);
+				vips_image_signals[SIG_EVAL], 0, image->time);
 	}
 }
 
@@ -1566,7 +1604,7 @@ void
 vips_image_posteval(VipsImage *image)
 {
 	if (image->progress_signal &&
-		image->progress_signal->time) {
+		image->time) {
 		gint64 processed;
 
 		VIPS_DEBUG_MSG("vips_image_posteval: %p\n", image);
@@ -1579,6 +1617,7 @@ vips_image_posteval(VipsImage *image)
 		processed = image->time->tpels;
 		vips_progress_update(image->time, processed);
 
+#ifdef ENABLE_DEPRECATED
 		/* For vips7 compat, update the ->time on the signalling image
 		 * too, even though it may have a different width/height to
 		 * the image we are actually generating.
@@ -1586,6 +1625,7 @@ vips_image_posteval(VipsImage *image)
 		if (image->progress_signal->time != image->time)
 			vips_progress_update(image->progress_signal->time,
 				processed);
+#endif
 
 		if (!vips_image_get_typeof(image, "hide-progress"))
 			g_signal_emit(image->progress_signal,
@@ -1621,8 +1661,9 @@ vips_image_set_progress(VipsImage *image, gboolean progress)
  * vips_image_iskilled:
  * @image: image to test
  *
- * If @image has been killed (see [method@Image.set_kill]), set an error message,
- * clear the [class@Image].kill flag and return `TRUE`. Otherwise return `FALSE`.
+ * If @image has been killed (see [method@Image.set_kill]), set an error
+ * message, clear the [class@Image].kill flag and return `TRUE`. Otherwise
+ * return `FALSE`.
  *
  * Handy for loops which need to run sets of threads which can fail.
  *
@@ -1636,19 +1677,19 @@ vips_image_iskilled(VipsImage *image)
 {
 	gboolean kill;
 
-	kill = image->kill;
+	kill = g_atomic_int_get(&image->kill);
 
 	// check the image we are signalling progress on too
 	if (image->progress_signal)
-		kill |= image->progress_signal->kill;
+		kill |= g_atomic_int_get(&image->progress_signal->kill);
 
 	/* Has kill been set for this image? If yes, abort evaluation.
 	 */
 	if (kill) {
-		VIPS_DEBUG_MSG("vips_image_iskilled: %s (%p) killed\n",
-			image->filename, image);
-		vips_error("VipsImage",
-			_("killed for image \"%s\""), image->filename);
+#ifdef VIPS_DEBUG
+		printf("vips_image_iskilled: %s (%p) killed\n", image->filename, image);
+#endif /*VIPS_DEBUG*/
+		vips_error("VipsImage", _("killed for image \"%s\""), image->filename);
 
 		/* We've picked up the kill message, it's now our caller's
 		 * responsibility to pass the message up the chain.
@@ -1673,15 +1714,17 @@ vips_image_iskilled(VipsImage *image)
 void
 vips_image_set_kill(VipsImage *image, gboolean kill)
 {
+#ifdef VIPS_DEBUG
 	if (image->kill != kill)
-		VIPS_DEBUG_MSG("vips_image_set_kill: %s (%p) %d\n",
+		printf("vips_image_set_kill: %s (%p) %d\n",
 			image->filename, image, kill);
+#endif
 
-	image->kill = kill;
+	g_atomic_int_set(&image->kill, kill);
 
 	// set here too
 	if (image->progress_signal)
-		image->progress_signal->kill = kill;
+		g_atomic_int_set(&image->progress_signal->kill, kill);
 }
 
 /* Fills the given buffer with a temporary filename.
@@ -1759,8 +1802,8 @@ vips_image_new_mode(const char *filename, const char *mode)
 /**
  * vips_image_new_memory: (skip)
  *
- * [ctor@Image.new_memory] creates a new [class@Image] which, when written to, will
- * create a memory image.
+ * [ctor@Image.new_memory] creates a new [class@Image] which, when written to,
+ * will create a memory image.
  *
  * ::: seealso
  *     [ctor@Image.new].
@@ -2065,7 +2108,7 @@ vips_image_new_from_memory(const void *data, size_t size,
 	if (size < VIPS_IMAGE_SIZEOF_IMAGE(image)) {
 		vips_error("VipsImage",
 			_("memory area too small -- "
-			  "should be %" G_GINT64_FORMAT " bytes, you passed %zd"),
+			  "should be %" G_GUINT64_FORMAT " bytes, you passed %zd"),
 			VIPS_IMAGE_SIZEOF_IMAGE(image), size);
 		VIPS_UNREF(image);
 		return NULL;
@@ -2137,6 +2180,8 @@ vips_image_new_from_memory_copy(const void *data, size_t size,
  * VIPS does not take
  * responsibility for the area of memory, it's up to you to make sure it's
  * freed when the image is closed. See for example [signal@Object::close].
+ *
+ * Use [ctor@Image.new_from_source] for a reference counted memory area.
  *
  * Load options may be given in @option_string as `[name=value,...]` or given as
  * a `NULL`-terminated list of name-value pairs at the end of the arguments.
@@ -2235,15 +2280,12 @@ vips_image_new_from_source(VipsSource *source,
 		/* Try with the old buffer-based loaders.
 		 */
 		VipsBlob *blob;
-		const void *buf;
-		size_t len;
-
 		if (!(blob = vips_source_map_blob(source)))
 			return NULL;
 
-		buf = vips_blob_get(blob, &len);
-		if (!(operation_name =
-					vips_foreign_find_load_buffer(buf, len))) {
+		size_t len;
+		const void *buf = vips_blob_get(blob, &len);
+		if (!(operation_name = vips_foreign_find_load_buffer(buf, len))) {
 			vips_area_unref(VIPS_AREA(blob));
 			return NULL;
 		}
@@ -2521,13 +2563,11 @@ vips_image_set_delete_on_close(VipsImage *image, gboolean delete_on_close)
 guint64
 vips_get_disc_threshold(void)
 {
-	static gboolean done = FALSE;
+	static gsize initialized = 0;
 	static guint64 threshold;
 
-	if (!done) {
+	if (g_once_init_enter(&initialized)) {
 		const char *env;
-
-		done = TRUE;
 
 		/* 100mb default.
 		 */
@@ -2546,6 +2586,8 @@ vips_get_disc_threshold(void)
 #ifdef DEBUG
 		printf("vips_get_disc_threshold: %zd bytes\n", threshold);
 #endif /*DEBUG*/
+
+		g_once_init_leave(&initialized, TRUE);
 	}
 
 	return threshold;
@@ -3098,38 +3140,10 @@ vips_image_ispartial(VipsImage *image)
 gboolean
 vips_image_hasalpha(VipsImage *image)
 {
-	/* The result of hasalpha is used to turn on things like
-	 * premultiplication, so we are rather conservative about when we
-	 * signal this. We don't want to premultiply things that should not be
-	 * premultiplied.
-	 */
-	switch (image->Type) {
-	case VIPS_INTERPRETATION_B_W:
-	case VIPS_INTERPRETATION_GREY16:
-		return image->Bands > 1;
+	int bands = vips_interpretation_bands(image->Type);
 
-	case VIPS_INTERPRETATION_RGB:
-	case VIPS_INTERPRETATION_CMC:
-	case VIPS_INTERPRETATION_LCH:
-	case VIPS_INTERPRETATION_LABS:
-	case VIPS_INTERPRETATION_sRGB:
-	case VIPS_INTERPRETATION_YXY:
-	case VIPS_INTERPRETATION_XYZ:
-	case VIPS_INTERPRETATION_LAB:
-	case VIPS_INTERPRETATION_RGB16:
-	case VIPS_INTERPRETATION_scRGB:
-	case VIPS_INTERPRETATION_HSV:
-		return image->Bands > 3;
-
-	case VIPS_INTERPRETATION_CMYK:
-		return image->Bands > 4;
-
-	default:
-		/* We can't really infer anything about bands from things like
-		 * HISTOGRAM or FOURIER.
-		 */
-		return FALSE;
-	}
+	return bands > 0 &&
+		image->Bands > bands;
 }
 
 /**
@@ -3148,7 +3162,15 @@ vips_image_hasalpha(VipsImage *image)
 int
 vips_image_write_prepare(VipsImage *image)
 {
-	g_assert(vips_object_sanity(VIPS_OBJECT(image)));
+	if (image->dtype == VIPS_IMAGE_PARTIAL) {
+		VIPS_DEBUG_MSG("vips_image_write_prepare: old-style output for %s\n",
+			image->filename);
+
+		image->dtype = VIPS_IMAGE_SETBUF;
+	}
+
+	if (!vips_object_sanity(VIPS_OBJECT(image)))
+		return -1;
 
 	if (image->Xsize <= 0 ||
 		image->Ysize <= 0 ||
@@ -3161,13 +3183,6 @@ vips_image_write_prepare(VipsImage *image)
 	 * are expecting it.
 	 */
 	image->Bbits = vips_format_sizeof(image->BandFmt) << 3;
-
-	if (image->dtype == VIPS_IMAGE_PARTIAL) {
-		VIPS_DEBUG_MSG("vips_image_write_prepare: old-style output for %s\n",
-			image->filename);
-
-		image->dtype = VIPS_IMAGE_SETBUF;
-	}
 
 	switch (image->dtype) {
 	case VIPS_IMAGE_MMAPINRW:
@@ -3309,8 +3324,7 @@ vips_image_rewind_output(VipsImage *image)
 		NULL);
 	if (vips_object_build(VIPS_OBJECT(image))) {
 		vips_error("VipsImage",
-			_("auto-rewind for %s failed"),
-			image->filename);
+			_("auto-rewind for %s failed"), image->filename);
 		return -1;
 	}
 
@@ -3383,8 +3397,65 @@ vips_image_copy_memory(VipsImage *image)
 		break;
 
 	default:
-		vips_error("vips_image_copy_memory",
-			"%s", _("image not readable"));
+		vips_error("vips_image_copy_memory", "%s", _("image not readable"));
+		return NULL;
+	}
+
+	return new;
+}
+
+/**
+ * vips_image_copy_draw:
+ * @image: image to copy to a drawable image
+ *
+ * This function allocates memory, renders @image into it, builds a new
+ * image around the memory area, and returns that.
+ *
+ * If the image is already a simple area of memory, it just refs @image and
+ * returns it.
+ *
+ * Call this before using the draw operations to make sure you have a
+ * memory image that can be modified.
+ *
+ * ::: seealso
+ *     [method@Image.wio_input].
+ *
+ * Returns: (transfer full): the new [class@Image], or `NULL` on error.
+ */
+VipsImage *
+vips_image_copy_draw(VipsImage *image)
+{
+	VipsImage *new;
+
+	switch (image->dtype) {
+	case VIPS_IMAGE_SETBUF:
+	case VIPS_IMAGE_SETBUF_FOREIGN:
+	case VIPS_IMAGE_MMAPINRW:
+		/* Can write to all these.
+		 */
+		new = image;
+		g_object_ref(new);
+		break;
+
+	case VIPS_IMAGE_MMAPIN:
+		/* we could use vips_remapfilerw() to remap the file as read-write,
+		 * but unfortunately it's not threadsafe :(
+		 *
+		 * Fall through to copy-to-ram instead.
+		 */
+
+	case VIPS_IMAGE_OPENOUT:
+	case VIPS_IMAGE_OPENIN:
+	case VIPS_IMAGE_PARTIAL:
+		new = vips_image_new_memory();
+		if (vips_image_write(image, new)) {
+			g_object_unref(new);
+			return NULL;
+		}
+		break;
+
+	default:
+		vips_error("vips_image_copy_draw", "%s", _("image not writeable"));
 		return NULL;
 	}
 
@@ -3416,7 +3487,8 @@ vips_image_wio_input(VipsImage *image)
 {
 	VipsImage *t1;
 
-	g_assert(vips_object_sanity(VIPS_OBJECT(image)));
+	if (!vips_object_sanity(VIPS_OBJECT(image)))
+		return -1;
 
 #ifdef DEBUG_IO
 	printf("vips_image_wio_input: wio input for %s\n",
@@ -3497,8 +3569,7 @@ vips_image_wio_input(VipsImage *image)
 		 */
 		if (vips_mapfile(image))
 			return -1;
-		image->data = (VipsPel *) image->baseaddr +
-			image->sizeof_header;
+		image->data = (VipsPel *) image->baseaddr + image->sizeof_header;
 		image->dtype = VIPS_IMAGE_MMAPIN;
 
 		break;
@@ -3559,8 +3630,7 @@ vips__image_wio_output(VipsImage *image)
 		break;
 
 	default:
-		vips_error("vips__image_wio_output",
-			"%s", _("image not writeable"));
+		vips_error("vips__image_wio_output", "%s", _("image not writeable"));
 		return -1;
 	}
 
@@ -3583,47 +3653,38 @@ vips__image_wio_output(VipsImage *image)
  * All in-place operations are inherently not thread-safe, so you need to take
  * great care in any case.
  *
+ * Use [method@Image.copy_draw] as a threadsafe alternative.
+ *
  * ::: seealso
- *     [method@Image.draw_circle], [method@Image.wio_input].
+ *     [method@Image.draw_circle], [method@Image.copy_draw].
  *
  * Returns: 0 on success, or -1 on error.
  */
 int
 vips_image_inplace(VipsImage *image)
 {
-	/* Do an vips_image_wio_input(). This will rewind, generate, etc.
+#ifdef DEBUG_LEAK
+	/* Warn if inplace is being called on a shared image.
+	 */
+	if (vips__leak &&
+		G_OBJECT(image)->ref_count > 2)
+		printf("vips_image_inplace: shared image %p\n", image);
+#endif /*DEBUG_LEAK*/
+
+	/* Do an vips_image_wio_input() to rewind, generate, etc., then verify
+	 * that the image is drawable.
 	 */
 	if (vips_image_wio_input(image))
 		return -1;
 
-	/* Look at the type.
+	/* Turn read-only mmap images into read-write.
 	 */
-	switch (image->dtype) {
-	case VIPS_IMAGE_SETBUF:
-	case VIPS_IMAGE_SETBUF_FOREIGN:
-	case VIPS_IMAGE_MMAPINRW:
-		/* No action necessary.
-		 */
-		break;
-
-	case VIPS_IMAGE_MMAPIN:
-		/* Try to remap read-write.
-		 */
-		if (vips_remapfilerw(image))
-			return -1;
-
-		break;
-
-	default:
-		vips_error("vips_image_inplace",
-			"%s", _("bad file type"));
+	if (image->dtype == VIPS_IMAGE_MMAPIN &&
+		vips_remapfilerw(image))
 		return -1;
-	}
 
-	/* This image is about to be changed (probably). Make sure it's not
-	 * in cache.
-	 */
-	vips_image_invalidate_all(image);
+	if (vips_check_draw("vips_image_inplace", image))
+		return -1;
 
 	return 0;
 }
@@ -3644,7 +3705,8 @@ vips_image_inplace(VipsImage *image)
 int
 vips_image_pio_input(VipsImage *image)
 {
-	g_assert(vips_object_sanity(VIPS_OBJECT(image)));
+	if (!vips_object_sanity(VIPS_OBJECT(image)))
+		return -1;
 
 #ifdef DEBUG_IO
 	printf("vips_image_pio_input: enabling partial input for %s\n",
@@ -3657,8 +3719,7 @@ vips_image_pio_input(VipsImage *image)
 		/* Should have been written to.
 		 */
 		if (!image->data) {
-			vips_error("vips_image_pio_input",
-				"%s", _("no image data"));
+			vips_error("vips_image_pio_input", "%s", _("no image data"));
 			return -1;
 		}
 
@@ -3683,7 +3744,6 @@ vips_image_pio_input(VipsImage *image)
 		break;
 
 	case VIPS_IMAGE_OPENOUT:
-
 		/* Free any resources the image holds and reset to a base
 		 * state.
 		 */
@@ -3693,8 +3753,7 @@ vips_image_pio_input(VipsImage *image)
 		break;
 
 	default:
-		vips_error("vips_image_pio_input",
-			"%s", _("image not readable"));
+		vips_error("vips_image_pio_input", "%s", _("image not readable"));
 		return -1;
 	}
 

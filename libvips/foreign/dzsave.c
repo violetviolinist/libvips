@@ -98,6 +98,8 @@
  *	- add dzsave_target
  * 8/9/23
  *	- add direct mode
+ * 24/11/25
+ *	- add gainmap support
  */
 
 /*
@@ -303,7 +305,7 @@ struct _VipsForeignSaveDz {
 
 	/* Count zoomify tiles we write.
 	 */
-	int tile_count;
+	int tile_count; // (atomic)
 
 	/* Where we write ... can be the filesystem, or a zip.
 	 */
@@ -332,6 +334,16 @@ struct _VipsForeignSaveDz {
 	 * saving .. used to test for blank tiles.
 	 */
 	VipsPel *ink;
+
+	/* The gainmap, if this image has one. Workers shrink and crop this during
+	 * tile save.
+	 */
+	VipsImage *gainmap;
+
+	/* Scale main image cods by this to get gainmap cods.
+	 */
+	double gainmap_hscale;
+	double gainmap_vscale;
 };
 
 typedef VipsForeignSaveClass VipsForeignSaveDzClass;
@@ -408,6 +420,7 @@ vips_foreign_save_dz_dispose(GObject *gobject)
 
 	VIPS_FREEF(vips__archive_free, dz->archive);
 	VIPS_UNREF(dz->target);
+	VIPS_UNREF(dz->gainmap);
 
 	VIPS_FREEF(level_free, dz->level);
 
@@ -623,7 +636,7 @@ write_properties(VipsForeignSaveDz *dz)
 							"TILESIZE=\"%d\" />\n",
 		dz->level->width,
 		dz->level->height,
-		dz->tile_count,
+		g_atomic_int_get(&dz->tile_count),
 		dz->tile_size);
 
 	if ((buf = vips_dbuf_steal(&dbuf, &len))) {
@@ -1108,7 +1121,7 @@ image_strip_allocate(VipsThreadState *state, void *a, gboolean *stop)
 	 * tiles across.
 	 */
 	if (strip->x / dz->tile_step >= level->tiles_across) {
-		*stop = TRUE;
+		g_atomic_int_set(stop, TRUE);
 #ifdef DEBUG_VERBOSE
 		printf("image_strip_allocate: done\n");
 #endif /*DEBUG_VERBOSE*/
@@ -1183,7 +1196,7 @@ tile_name(Level *level, int x, int y)
 
 		/* Used at the end in ImageProperties.xml
 		 */
-		dz->tile_count += 1;
+		g_atomic_int_inc(&dz->tile_count);
 
 		break;
 
@@ -1363,7 +1376,7 @@ image_strip_work(VipsThreadState *state, void *a)
 	/* killed is checked by sink_disc, but that's only once per strip, and
 	 * they can be huge. Check per output tile as well.
 	 */
-	if (vips_image_iskilled(save->in))
+	if (vips_image_iskilled(save->ready))
 		return -1;
 
 	/* We may be outside the real pixels.
@@ -1390,19 +1403,46 @@ image_strip_work(VipsThreadState *state, void *a)
 
 	if (dz->skip_blanks >= 0 &&
 		image_tile_equal(x, dz->skip_blanks, dz->ink)) {
-		g_object_unref(x);
-
 #ifdef DEBUG_VERBOSE
 		printf("image_strip_work: skipping blank tile %d x %d\n",
 			tile_x, tile_y);
 #endif /*DEBUG_VERBOSE*/
 
+		VIPS_UNREF(x);
 		return 0;
 	}
 
-	if (!(out = tile_name(level, tile_x, tile_y))) {
-		g_object_unref(x);
+	/* If there's a gainmap, generate and attach that too.
+	 */
+	if (dz->gainmap) {
+		VipsImage *a, *b;
 
+		if (vips_resize(dz->gainmap, &a, 1.0 / level->sub,
+			"vscale", 1.0 / level->sub,
+			"kernel", VIPS_KERNEL_LINEAR,
+			NULL)) {
+			VIPS_UNREF(x);
+			return -1;
+		}
+
+		int left = dz->gainmap_hscale * tile_x * dz->tile_size;
+		int top = dz->gainmap_vscale * tile_y * dz->tile_size;
+		int width = VIPS_MAX(1, dz->gainmap_hscale * state->pos.width);
+		int height = VIPS_MAX(1, dz->gainmap_vscale * state->pos.height);
+		if (vips_extract_area(a, &b, left, top, width, height, NULL)) {
+			VIPS_UNREF(a);
+			VIPS_UNREF(x);
+			return -1;
+		}
+		VIPS_UNREF(a);
+
+		vips_image_set_image(x, "gainmap", b);
+
+		VIPS_UNREF(b);
+	}
+
+	if (!(out = tile_name(level, tile_x, tile_y))) {
+		VIPS_UNREF(x);
 		return -1;
 	}
 
@@ -1412,14 +1452,14 @@ image_strip_work(VipsThreadState *state, void *a)
 	vips_image_set_int(x, VIPS_META_CONCURRENCY, 1);
 
 	if (write_image(dz, x, out, dz->suffix)) {
-		g_free(out);
-		g_object_unref(x);
+		VIPS_FREE(out);
+		VIPS_UNREF(x);
 
 		return -1;
 	}
 
-	g_free(out);
-	g_object_unref(x);
+	VIPS_FREE(out);
+	VIPS_UNREF(x);
 
 #ifdef DEBUG_VERBOSE
 	printf("image_strip_work: success\n");
@@ -1433,10 +1473,39 @@ image_strip_work(VipsThreadState *state, void *a)
 typedef struct _DirectStrip {
 	Level *level;
 
+	/* Private image for this strip write.
+	 */
+	VipsImage *image;
+
 	/* Allocate the next tile on this boundary.
 	 */
 	int x;
 } DirectStrip;
+
+static int
+direct_strip_init(DirectStrip *strip, Level *level)
+{
+	strip->level = level;
+	strip->x = 0;
+
+	/* We need a private image so we can modify the metadata.
+	 */
+	if (vips_copy(level->image, &strip->image, NULL))
+		return -1;
+
+	/* We don't want threadpool_run to minimise on completion -- we need to
+	 * keep the cache on the pipeline before us.
+	 */
+	vips_image_set_int(strip->image, "vips-no-minimise", 1);
+
+	return 0;
+}
+
+static void
+direct_strip_free(DirectStrip *strip)
+{
+	VIPS_UNREF(strip->image);
+}
 
 static int
 direct_strip_allocate(VipsThreadState *state, void *a, gboolean *stop)
@@ -1456,7 +1525,7 @@ direct_strip_allocate(VipsThreadState *state, void *a, gboolean *stop)
 	 * tiles across.
 	 */
 	if (strip->x / dz->tile_step >= level->tiles_across) {
-		*stop = TRUE;
+		g_atomic_int_set(stop, TRUE);
 #ifdef DEBUG_VERBOSE
 		printf("direct_strip_allocate: done\n");
 #endif /*DEBUG_VERBOSE*/
@@ -1486,8 +1555,7 @@ direct_strip_allocate(VipsThreadState *state, void *a, gboolean *stop)
 
 static int
 direct_image_write(VipsForeignSaveDz *dz,
-	VipsRegion *region, VipsRect *rect,
-	const char *filename)
+	VipsRegion *region, VipsRect *rect, const char *filename)
 {
 	VipsForeignSave *save = VIPS_FOREIGN_SAVE(dz);
 	VipsTarget *target;
@@ -1537,7 +1605,7 @@ direct_strip_work(VipsThreadState *state, void *a)
 	/* killed is checked by sink_disc, but that's only once per strip, and
 	 * they can be huge. Check per output tile as well.
 	 */
-	if (vips_image_iskilled(save->in))
+	if (vips_image_iskilled(save->ready))
 		return -1;
 
 	/* We may be outside the real pixels.
@@ -1590,20 +1658,22 @@ strip_save(Level *level)
 #endif /*DEBUG_VERBOSE*/
 
 	if (level->dz->direct) {
-		DirectStrip strip = { level, 0 };
+		DirectStrip strip;
 
-		/* We don't want threadpoolrun to minimise on completion -- we need to
-		 * keep the cache on the pipeline before us.
-		 */
-		vips_image_set_int(level->image, "vips-no-minimise", 1);
+		if (direct_strip_init(&strip, level))
+			return -1;
 
-		if (vips_threadpool_run(level->image,
+		if (vips_threadpool_run(strip.image,
 				vips_thread_state_new,
 				direct_strip_allocate,
 				direct_strip_work,
 				NULL,
-				&strip))
+				&strip)) {
+			direct_strip_free(&strip);
 			return -1;
+		}
+
+		direct_strip_free(&strip);
 	}
 	else {
 		ImageStrip strip;
@@ -2074,16 +2144,6 @@ vips_foreign_save_dz_build(VipsObject *object)
 		save->ready = z;
 	}
 
-	/* We use ink to check for blank tiles.
-	 */
-	if (dz->skip_blanks >= 0) {
-		if (!(dz->ink = vips__vector_to_ink(
-				  class->nickname, save->ready,
-				  VIPS_AREA(save->background)->data, NULL,
-				  VIPS_AREA(save->background)->n)))
-			return -1;
-	}
-
 	/* The real (not background) pixels we have. save->ready can be a lot
 	 * bigger. left/top are moved if we centre.
 	 */
@@ -2091,6 +2151,30 @@ vips_foreign_save_dz_build(VipsObject *object)
 	save_area.top = 0;
 	save_area.width = save->ready->Xsize;
 	save_area.height = save->ready->Ysize;
+
+	/* Load the gainmap, if any.
+	 */
+	if ((dz->gainmap = vips_image_get_gainmap(save->ready))) {
+		dz->gainmap_hscale = (double) dz->gainmap->Xsize / save->ready->Xsize;
+		dz->gainmap_vscale = (double) dz->gainmap->Ysize / save->ready->Ysize;
+
+		/* Don't check for blanks, too annoying with a gainmap as well.
+		 */
+		dz->skip_blanks = -1;
+
+		/* Direct mode does not support gainmaps.
+		 */
+		dz->direct = FALSE;
+	}
+
+	/* We use ink to check for blank tiles.
+	 */
+	if (dz->skip_blanks >= 0) {
+		if (!(dz->ink = vips__vector_to_ink(class->nickname, save->ready,
+				VIPS_AREA(save->background)->data, NULL,
+				VIPS_AREA(save->background)->n)))
+			return -1;
+	}
 
 	/* In google mode, we expand the image so we have complete tiles in every
 	 * level. We shrink to fit in one tile, then expand those dimensions out
@@ -2145,7 +2229,28 @@ vips_foreign_save_dz_build(VipsObject *object)
 
 		VIPS_UNREF(save->ready);
 		save->ready = z;
+
+		if (dz->gainmap) {
+			if (vips_embed(dz->gainmap, &z,
+				save_area.left * dz->gainmap_hscale,
+				save_area.top * dz->gainmap_vscale,
+				width * dz->gainmap_hscale,
+				height * dz->gainmap_vscale,
+				"background", save->background,
+				NULL))
+				return -1;
+
+			VIPS_UNREF(dz->gainmap);
+			dz->gainmap = z;
+		}
 	}
+
+	/* Force gainmap decode -- we don't want to delay this until first tile
+	 * write.
+	 */
+	if (dz->gainmap &&
+		vips_image_wio_input(dz->gainmap))
+		return -1;
 
 #ifdef DEBUG
 	printf("vips_foreign_save_dz_build: tile_size == %d\n", dz->tile_size);
@@ -2183,6 +2288,13 @@ vips_foreign_save_dz_build(VipsObject *object)
 			else
 				dz->dirname = g_strdup(".");
 		}
+	}
+
+	if (strchr(dz->imagename, '/') || strchr(dz->imagename, '\\') ||
+		(strlen(dz->imagename) > 0 && dz->imagename[0] == '.')) {
+		vips_error("dzsave", "%s",
+			_("imagename contains a path separator"));
+		return -1;
 	}
 
 	/* If we're writing thing.zip or thing.szi, default to zip
@@ -2522,8 +2634,10 @@ vips_foreign_save_dz_target_build(VipsObject *object)
 	VipsForeignSaveDz *dz = (VipsForeignSaveDz *) object;
 	VipsForeignSaveDzTarget *target = (VipsForeignSaveDzTarget *) object;
 
-	dz->target = target->target;
-	g_object_ref(dz->target);
+	if (target->target) {
+		dz->target = target->target;
+		g_object_ref(dz->target);
+	}
 
 	return VIPS_OBJECT_CLASS(vips_foreign_save_dz_target_parent_class)
 		->build(object);
@@ -2741,7 +2855,7 @@ vips_foreign_save_dz_buffer_init(VipsForeignSaveDzBuffer *buffer)
  * Use @layout [enum@Vips.ForeignDzLayout.IIIF3] for IIIF v3 layout.
  *
  * ::: tip "Optional arguments"
- *     * @basename: `gchararray`, base part of name
+ *     * @imagename: `gchararray`, base part of name
  *     * @layout: [enum@ForeignDzLayout], directory layout convention
  *     * @suffix: `gchararray`, suffix for tiles
  *     * @overlap: `gint`, set tile overlap
@@ -2785,7 +2899,7 @@ vips_dzsave(VipsImage *in, const char *name, ...)
  *
  * As [method@Image.dzsave], but save to a memory buffer.
  *
- * Output is always in a zip container. Use @basename to set the name of the
+ * Output is always in a zip container. Use @imagename to set the name of the
  * directory that the zip will create when unzipped.
  *
  * The address of the buffer is returned in @buf, the length of the buffer in
@@ -2793,7 +2907,7 @@ vips_dzsave(VipsImage *in, const char *name, ...)
  * are done with it.
  *
  * ::: tip "Optional arguments"
- *     * @basename: `gchararray`, base part of name
+ *     * @imagename: `gchararray`, base part of name
  *     * @layout: [enum@ForeignDzLayout], directory layout convention
  *     * @suffix: `gchararray`, suffix for tiles
  *     * @overlap: `gint`, set tile overlap
@@ -2852,7 +2966,7 @@ vips_dzsave_buffer(VipsImage *in, void **buf, size_t *len, ...)
  * As [method@Image.dzsave], but save to a target.
  *
  * ::: tip "Optional arguments"
- *     * @basename: `gchararray`, base part of name
+ *     * @imagename: `gchararray`, base part of name
  *     * @layout: [enum@ForeignDzLayout], directory layout convention
  *     * @suffix: `gchararray`, suffix for tiles
  *     * @overlap: `gint`, set tile overlap

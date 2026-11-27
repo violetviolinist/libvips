@@ -306,7 +306,7 @@ vips_foreign_save_jp2k_rgb_to_ycc(VipsRegion *region,
 	{ \
 		ACC_TYPE *acc = (ACC_TYPE *) accumulate; \
 		OUTPUT_TYPE *tq = (OUTPUT_TYPE *) q; \
-		const int n_pels = comp->dx * comp->dy; \
+		const int dy = VIPS_MIN(comp->dy, tile->height - y * comp->dy); \
 \
 		PIXEL_TYPE *tp; \
 		ACC_TYPE *ap; \
@@ -317,7 +317,7 @@ vips_foreign_save_jp2k_rgb_to_ycc(VipsRegion *region,
 			tp += n_bands; \
 		} \
 \
-		for (z = 1; z < comp->dy; z++) { \
+		for (z = 1; z < dy; z++) { \
 			tp = (PIXEL_TYPE *) (p + z * lskip); \
 			for (x = 0; x < tile->width; x++) { \
 				acc[x] += *tp; \
@@ -327,10 +327,12 @@ vips_foreign_save_jp2k_rgb_to_ycc(VipsRegion *region,
 \
 		ap = acc; \
 		for (x = 0; x < output_width; x++) { \
+			const int dx = VIPS_MIN(comp->dx, tile->width - x * comp->dx); \
+			const int n_pels = dx * dy; \
 			ACC_TYPE sum; \
 \
 			sum = 0; \
-			for (z = 0; z < comp->dx; z++) \
+			for (z = 0; z < dx; z++) \
 				sum += ap[z]; \
 \
 			tq[x] = (sum + n_pels / 2) / n_pels; \
@@ -833,7 +835,7 @@ vips_foreign_save_jp2k_build(VipsObject *object)
 		break;
 
 	case VIPS_FOREIGN_SUBSAMPLE_ON:
-		jp2k->subsample = TRUE;
+		jp2k->subsample = save->ready->Bands == 3;
 		break;
 
 	case VIPS_FOREIGN_SUBSAMPLE_OFF:
@@ -952,6 +954,7 @@ vips_foreign_save_jp2k_class_init(VipsForeignSaveJp2kClass *class)
 {
 	GObjectClass *gobject_class = G_OBJECT_CLASS(class);
 	VipsObjectClass *object_class = (VipsObjectClass *) class;
+	VipsOperationClass *operation_class = VIPS_OPERATION_CLASS(class);
 	VipsForeignClass *foreign_class = (VipsForeignClass *) class;
 	VipsForeignSaveClass *save_class = (VipsForeignSaveClass *) class;
 
@@ -962,6 +965,10 @@ vips_foreign_save_jp2k_class_init(VipsForeignSaveJp2kClass *class)
 	object_class->nickname = "jp2ksave_base";
 	object_class->description = _("save image in JPEG2000 format");
 	object_class->build = vips_foreign_save_jp2k_build;
+
+	/* OpenJPEG is fuzzed, but not by us.
+	 */
+	operation_class->flags |= VIPS_OPERATION_UNTRUSTED;
 
 	foreign_class->suffs = vips__jp2k_suffs;
 
@@ -1037,7 +1044,8 @@ vips_foreign_save_jp2k_file_build(VipsObject *object)
 	VipsForeignSaveJp2k *jp2k = (VipsForeignSaveJp2k *) object;
 	VipsForeignSaveJp2kFile *file = (VipsForeignSaveJp2kFile *) object;
 
-	if (!(jp2k->target = vips_target_new_to_file(file->filename)))
+	if (file->filename &&
+		!(jp2k->target = vips_target_new_to_file(file->filename)))
 		return -1;
 
 	return VIPS_OBJECT_CLASS(vips_foreign_save_jp2k_file_parent_class)
@@ -1315,6 +1323,22 @@ vips__foreign_save_jp2k_compress_free(TileCompress *compress)
 	VIPS_FREE(compress->accumulate);
 }
 
+gboolean
+vips__foreign_save_jp2k_can_save(void)
+{
+	VipsForeignSaveJp2kTargetClass *class =
+		g_type_class_peek(vips_foreign_save_jp2k_target_get_type());
+	VipsOperationClass *operation_class = VIPS_OPERATION_CLASS(class);
+
+	if (operation_class->flags & VIPS_OPERATION_BLOCKED) {
+		vips_error(VIPS_OBJECT_CLASS(operation_class)->nickname,
+			"%s", _("operation is blocked"));
+		return FALSE;
+	}
+
+	return TRUE;
+}
+
 /* Compress area @tile within @region and write to @target as a @tile_width by
  * @tile_height jp2k compressed image. This is called from eg. vips2tiff to
  * write jp2k-compressed tiles.
@@ -1418,14 +1442,20 @@ vips__foreign_save_jp2k_compress(VipsRegion *region,
 
 #else /*!HAVE_LIBOPENJP2*/
 
+gboolean
+vips__foreign_save_jp2k_can_save(void)
+{
+	vips_error("jp2k",
+		"%s", _("libvips built without JPEG2000 support"));
+	return FALSE;
+}
+
 int
 vips__foreign_save_jp2k_compress(VipsRegion *region,
 	VipsRect *tile, VipsTarget *target,
 	int tile_width, int tile_height,
 	gboolean save_as_ycc, gboolean subsample, gboolean lossless, int Q)
 {
-	vips_error("jp2k",
-		"%s", _("libvips built without JPEG2000 support"));
 	return -1;
 }
 

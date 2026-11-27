@@ -14,8 +14,10 @@
  * 	- rename "speed" as "effort" for consistency with other savers
  * 22/12/21
  * 	- add >8 bit support
- * 22/10/11
- *      - improve rules for 16-bit write [johntrunc]
+ * 10/11/22
+ *  - improve rules for 16-bit write [johntrunc]
+ * xx/01/26 [Starbix]
+ *  - write nclx tag if in CICP colour space
  */
 
 /*
@@ -129,6 +131,12 @@ typedef struct _VipsForeignSaveHeif {
 	 * other encoders.
 	 */
 	int speed;
+
+	/* Tuning parameters.
+	 */
+	const char *tune;
+
+	const char *options;
 
 } VipsForeignSaveHeif;
 
@@ -287,18 +295,71 @@ vips_foreign_save_heif_write_page(VipsForeignSaveHeif *heif, int page)
 	options = heif_encoding_options_alloc();
 	options->save_alpha_channel = save->ready->Bands > 3;
 
+#ifdef HAVE_HEIF_CONTENT_LIGHT_LEVEL
+	if (vips__image_is_clli(save->ready)) {
+		int max_content_light_level;
+		int max_frame_average_light_level;
+		if (vips__image_get_clli(save->ready,
+			&max_content_light_level, &max_frame_average_light_level)) {
+			heif_encoding_options_free(options);
+			return -1;
+		}
+
+		struct heif_content_light_level clli = {
+			.max_content_light_level = max_content_light_level,
+			.max_pic_average_light_level = max_frame_average_light_level,
+		};
+		heif_image_set_content_light_level(heif->img, &clli);
+	}
+#endif /*HAVE_HEIF_CONTENT_LIGHT_LEVEL*/
+
 #ifdef HAVE_HEIF_ENCODING_OPTIONS_OUTPUT_NCLX_PROFILE
-	/* Matrix coefficients have to be identity (CICP x/y/0) in lossless
-	 * mode.
-	 */
-	if (heif->lossless) {
+	if (vips__image_is_cicp(save->ready)) {
+		int colour_primaries;
+		int transfer_characteristics;
+		int matrix_coefficients;
+		int full_range_flag;
+		if (vips__image_get_cicp(save->ready,
+				&colour_primaries, &transfer_characteristics,
+				&matrix_coefficients, &full_range_flag) ||
+			(!(nclx = heif_nclx_color_profile_alloc()))) {
+			heif_encoding_options_free(options);
+			return -1;
+		}
+
+		nclx->color_primaries = colour_primaries;
+		nclx->transfer_characteristics = transfer_characteristics;
+		nclx->matrix_coefficients = matrix_coefficients;
+		nclx->full_range_flag = full_range_flag;
+
+		options->output_nclx_profile = nclx;
+
+#ifdef HAVE_HEIF_ENCODING_OPTIONS_SAVE_TWO_COLR_BOXES
+		/* When we have both ICC and NCLX with an HDR transfer function,
+		 * write both colr boxes so the NCLX is preserved. ICC alone
+		 * cannot describe PQ or HLG.
+		 */
+		if ((save->profile ||
+				vips_image_get_typeof(save->ready, VIPS_META_ICC_NAME)) &&
+			vips__image_is_cicp_hdr(save->ready))
+			options->save_two_colr_boxes_when_ICC_and_nclx_available = 1;
+#endif
+	}
+	else if (heif->lossless) {
 		if (!(nclx = heif_nclx_color_profile_alloc())) {
 			heif_encoding_options_free(options);
 			return -1;
 		}
 
-		nclx->matrix_coefficients = heif_matrix_coefficients_RGB_GBR;
 		options->output_nclx_profile = nclx;
+	}
+
+	/* Matrix coefficients have to be identity (CICP x/y/0) and range has to be
+	 * full in lossless mode, since limited range can't hold every sample.
+	 */
+	if (heif->lossless) {
+		nclx->matrix_coefficients = heif_matrix_coefficients_RGB_GBR;
+		nclx->full_range_flag = 1;
 
 		/* Ensure nclx profile is actually written with libheif < v1.17.2.
 		 */
@@ -311,23 +372,19 @@ vips_foreign_save_heif_write_page(VipsForeignSaveHeif *heif, int page)
 	 * Orientation is defined using irot and imir transformations.
 	 */
 	options->image_orientation = vips_image_get_orientation(save->ready);
-	vips_autorot_remove_angle(save->ready);
 #endif
 
 #ifdef DEBUG
-	{
-		GTimer *timer = g_timer_new();
-
-		printf("calling heif_context_encode_image() ...\n");
+	GTimer *timer = g_timer_new();
+	printf("calling heif_context_encode_image() ...\n");
 #endif /*DEBUG*/
 
-		error = heif_context_encode_image(heif->ctx,
-			heif->img, heif->encoder, options, &heif->handle);
+	error = heif_context_encode_image(heif->ctx,
+		heif->img, heif->encoder, options, &heif->handle);
 
 #ifdef DEBUG
-		printf("... libheif took %.2g seconds\n", g_timer_elapsed(timer, NULL));
-		g_timer_destroy(timer);
-	}
+	printf("... libheif took %.2g seconds\n", g_timer_elapsed(timer, NULL));
+	g_timer_destroy(timer);
 #endif /*DEBUG*/
 
 	heif_encoding_options_free(options);
@@ -413,6 +470,7 @@ vips_foreign_save_heif_pack(VipsForeignSaveHeif *heif,
 	else if (save->ready->BandFmt == VIPS_FORMAT_USHORT &&
 		heif->bitdepth > 8) {
 		/* 16-bit native byte order source, 16 bit bigendian write.
+		 * See above: vips_bitdepth is the container width.
 		 */
 		int vips_bitdepth =
 			save->ready->Type == VIPS_INTERPRETATION_RGB16 ||
@@ -504,6 +562,7 @@ vips_foreign_save_heif_write(struct heif_context *ctx,
 static int
 vips_foreign_save_heif_build(VipsObject *object)
 {
+	VipsObjectClass *class = VIPS_OBJECT_GET_CLASS(object);
 	VipsForeignSave *save = (VipsForeignSave *) object;
 	VipsForeignSaveHeif *heif = (VipsForeignSaveHeif *) object;
 
@@ -516,7 +575,7 @@ vips_foreign_save_heif_build(VipsObject *object)
 #endif
 	gboolean has_alpha;
 
-	if (VIPS_OBJECT_CLASS(vips_foreign_save_heif_parent_class)-> build(object))
+	if (VIPS_OBJECT_CLASS(vips_foreign_save_heif_parent_class)->build(object))
 		return -1;
 
 	/* If the old, deprecated "speed" param is being used and the new
@@ -529,6 +588,16 @@ vips_foreign_save_heif_build(VipsObject *object)
 	/* The "lossless" param implies no chroma subsampling.
 	 */
 	if (heif->lossless)
+		heif->subsample_mode = VIPS_FOREIGN_SUBSAMPLE_OFF;
+
+	/* Identity matrix coefficients (RGB) require 4:4:4 -- chroma
+	 * subsampling is only valid for YCbCr.
+	 */
+	int matrix_coefficients;
+	if (vips_image_get_typeof(save->ready, VIPS_META_CICP_MATRIX_COEFFICIENTS) &&
+		!vips_image_get_int(save->ready,
+			VIPS_META_CICP_MATRIX_COEFFICIENTS, &matrix_coefficients) &&
+		matrix_coefficients == VIPS_CICP_MATRIX_RGB)
 		heif->subsample_mode = VIPS_FOREIGN_SUBSAMPLE_OFF;
 
 	/* Default 12 bit save for 16-bit images.
@@ -668,9 +737,52 @@ vips_foreign_save_heif_build(VipsObject *object)
 		return -1;
 	}
 
-	/* TODO .. support extra per-encoder params with
-	 * heif_encoder_list_parameters().
-	 */
+	if (heif->tune) {
+		error = heif_encoder_set_parameter_string(heif->encoder,
+			"tune", heif->tune);
+		if (error.code &&
+			error.subcode != heif_suberror_Unsupported_parameter) {
+			vips__heif_error(&error);
+			return -1;
+		}
+	}
+
+	if (heif->options) {
+		const char *p = heif->options;
+		VipsToken token;
+		char name[VIPS_PATH_MAX];
+		char value[VIPS_PATH_MAX];
+
+		if (strlen(p) >= VIPS_PATH_MAX) {
+			vips_error(class->nickname, "%s", _("options string too long"));
+			return -1;
+		}
+
+		while ((p = vips__token_get(p, &token, name, sizeof(name) - 1))) {
+			if (token != VIPS_TOKEN_STRING) {
+				vips_error(class->nickname, "%s", _("expected parameter name"));
+				return -1;
+			}
+			if (!(p = vips__token_need(p, VIPS_TOKEN_EQUALS,
+					  value, sizeof(value) - 1)) ||
+				!(p = vips__token_need(p, VIPS_TOKEN_STRING,
+					  value, sizeof(value) - 1)))
+				return -1;
+
+			error = heif_encoder_set_parameter(heif->encoder, name, value);
+			if (error.code) {
+				vips__heif_error(&error);
+				return -1;
+			}
+
+			if (!(p = vips__token_get(p, &token, value, sizeof(value) - 1)))
+				break;
+			if (token != VIPS_TOKEN_COMMA) {
+				vips_error(class->nickname, "%s", _("expected comma"));
+				return -1;
+			}
+		}
+	}
 
 	heif->page_width = save->ready->Xsize;
 	heif->page_height = vips_image_get_page_height(save->ready);
@@ -766,7 +878,9 @@ vips_foreign_save_heif_class_init(VipsForeignSaveHeifClass *class)
 	object_class->build = vips_foreign_save_heif_build;
 
 	save_class->saveable =
-		VIPS_FOREIGN_SAVEABLE_RGB | VIPS_FOREIGN_SAVEABLE_ALPHA;
+		VIPS_FOREIGN_SAVEABLE_RGB |
+		VIPS_FOREIGN_SAVEABLE_ALPHA |
+		VIPS_FOREIGN_SAVEABLE_CICP;
 	save_class->format_table = vips_heif_bandfmt;
 
 	VIPS_ARG_INT(class, "Q", 10,
@@ -827,6 +941,20 @@ vips_foreign_save_heif_class_init(VipsForeignSaveHeifClass *class)
 		G_STRUCT_OFFSET(VipsForeignSaveHeif, selected_encoder),
 		VIPS_TYPE_FOREIGN_HEIF_ENCODER,
 		VIPS_FOREIGN_HEIF_ENCODER_AUTO);
+
+	VIPS_ARG_STRING(class, "tune", 19,
+		_("Tune"),
+		_("Tuning parameters"),
+		VIPS_ARGUMENT_OPTIONAL_INPUT,
+		G_STRUCT_OFFSET(VipsForeignSaveHeif, tune),
+		NULL);
+
+	VIPS_ARG_STRING(class, "options", 20,
+		_("Options"),
+		_("Encoder-specific options"),
+		VIPS_ARGUMENT_OPTIONAL_INPUT,
+		G_STRUCT_OFFSET(VipsForeignSaveHeif, options),
+		NULL);
 }
 
 static void
@@ -864,11 +992,13 @@ vips_foreign_save_heif_file_build(VipsObject *object)
 	VipsForeignSaveHeif *heif = (VipsForeignSaveHeif *) object;
 	VipsForeignSaveHeifFile *file = (VipsForeignSaveHeifFile *) object;
 
-	if (!(heif->target = vips_target_new_to_file(file->filename)))
-		return -1;
+	if (file->filename) {
+		if (!(heif->target = vips_target_new_to_file(file->filename)))
+			return -1;
 
-	if (vips_iscasepostfix(file->filename, ".avif"))
-		heif->compression = VIPS_FOREIGN_HEIF_COMPRESSION_AV1;
+		if (vips_iscasepostfix(file->filename, ".avif"))
+			heif->compression = VIPS_FOREIGN_HEIF_COMPRESSION_AV1;
+	}
 
 	return VIPS_OBJECT_CLASS(vips_foreign_save_heif_file_parent_class)
 		->build(object);

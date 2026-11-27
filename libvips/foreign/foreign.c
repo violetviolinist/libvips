@@ -357,19 +357,19 @@ static GQuark vips__foreign_load_operation = 0;
  *
  * Some hints about the image loader.
  *
- * [flags@Vips.ForeignFlags.PARTIAL] means that the image can be read directly from the
- * file without needing to be unpacked to a temporary image first.
+ * [flags@Vips.ForeignFlags.PARTIAL] means that the image can be read directly
+ * from the file without needing to be unpacked to a temporary image first.
  *
- * [flags@Vips.ForeignFlags.SEQUENTIAL] means that the loader supports lazy reading, but
- * only top-to-bottom (sequential) access. Formats like PNG can read sets of
- * scanlines, for example, but only in order.
+ * [flags@Vips.ForeignFlags.SEQUENTIAL] means that the loader supports lazy
+ * reading, but only top-to-bottom (sequential) access. Formats like PNG can
+ * read sets of scanlines, for example, but only in order.
  *
  * If neither PARTIAL or SEQUENTIAL is set, the loader only supports whole
  * image read. Setting both PARTIAL and SEQUENTIAL is an error.
  *
- * [flags@Vips.ForeignFlags.BIGENDIAN] means that image pixels are most-significant byte
- * first. Depending on the native byte order of the host machine, you may
- * need to swap bytes. See [method@Image.copy].
+ * [flags@Vips.ForeignFlags.BIGENDIAN] means that image pixels are
+ * most-significant byte first. Depending on the native byte order of the
+ * host machine, you may need to swap bytes. See [method@Image.copy].
  */
 
 G_DEFINE_ABSTRACT_TYPE(VipsForeign, vips_foreign, VIPS_TYPE_OPERATION);
@@ -890,8 +890,7 @@ vips_foreign_flags(const char *loader, const char *filename)
 	const VipsObjectClass *class;
 
 	if ((class = vips_class_find("VipsForeignLoad", loader))) {
-		VipsForeignLoadClass *load_class =
-			VIPS_FOREIGN_LOAD_CLASS(class);
+		VipsForeignLoadClass *load_class = VIPS_FOREIGN_LOAD_CLASS(class);
 
 		if (load_class->get_flags_filename)
 			return load_class->get_flags_filename(filename);
@@ -985,15 +984,25 @@ vips_foreign_load_temp(VipsForeignLoad *load)
 /* Check two images for compatibility: their geometries need to match.
  */
 static gboolean
-vips_foreign_load_iscompat(VipsImage *a, VipsImage *b)
+vips_foreign_load_iscompat(VipsForeignLoad *load, VipsImage *image)
 {
-	if (a->Xsize != b->Xsize ||
-		a->Ysize != b->Ysize ||
-		a->Bands != b->Bands ||
-		a->Coding != b->Coding ||
-		a->BandFmt != b->BandFmt) {
-		vips_error("VipsForeignLoad", "%s",
+	if (load->real->Xsize != image->Xsize ||
+		load->real->Ysize != image->Ysize ||
+		load->real->Bands != image->Bands ||
+		load->real->Coding != image->Coding ||
+		load->real->BandFmt != image->BandFmt) {
+		VipsObjectClass *class = VIPS_OBJECT_GET_CLASS(load);
+		vips_error(class->nickname, "%s",
 			_("images do not match between header and load"));
+
+#ifdef DEBUG
+		printf("vips_foreign_load_iscompat: geometry change\n");
+		printf("\theader reported: ");
+		vips_object_print_summary(VIPS_OBJECT(image));
+		printf("\tload reported: ");
+		vips_object_print_summary(VIPS_OBJECT(load->real));
+#endif /*DEBUG*/
+
 		return FALSE;
 	}
 
@@ -1007,12 +1016,19 @@ static void *
 vips_foreign_load_start(VipsImage *out, void *a, void *b)
 {
 	VipsForeignLoad *load = VIPS_FOREIGN_LOAD(b);
-	VipsForeignLoadClass *class = VIPS_FOREIGN_LOAD_GET_CLASS(load);
+	VipsObjectClass *class = VIPS_OBJECT_GET_CLASS(load);
+	VipsForeignLoadClass *load_class = VIPS_FOREIGN_LOAD_CLASS(class);
 
-	/* If this start has failed before in another thread, we can fail now.
+	/* If this start has failed before, either in another thread or in an
+	 * earlier load, we can fail now.
 	 */
-	if (load->error)
+	if (load->error) {
+		/* We must set an error, since failing without an error message could
+		 * confuse our caller.
+		 */
+		vips_error(class->nickname, "%s", _("load error"));
 		return NULL;
+	}
 
 	if (!load->real) {
 		if (!(load->real = vips_foreign_load_temp(load)))
@@ -1048,9 +1064,10 @@ vips_foreign_load_start(VipsImage *out, void *a, void *b)
 		 *
 		 * If the load fails, we need to stop.
 		 */
-		if (class->load(load) ||
+		if (load_class->load(load) ||
+			!vips_object_sanity(VIPS_OBJECT(load->real)) ||
 			vips_image_pio_input(load->real) ||
-			!vips_foreign_load_iscompat(load->real, out)) {
+			!vips_foreign_load_iscompat(load, out)) {
 			vips_operation_invalidate(VIPS_OPERATION(load));
 			load->error = TRUE;
 
@@ -1142,8 +1159,7 @@ vips_foreign_load_build(VipsObject *object)
 
 	g_object_set(object, "out", vips_image_new(), NULL);
 
-	vips_image_set_string(load->out,
-		VIPS_META_LOADER, class->nickname);
+	vips_image_set_string(load->out, VIPS_META_LOADER, class->nickname);
 
 #ifdef DEBUG
 	printf("vips_foreign_load_build: triggering ->header\n");
@@ -1151,9 +1167,11 @@ vips_foreign_load_build(VipsObject *object)
 
 	/* Read the header into @out.
 	 */
-	if (fclass->header &&
-		fclass->header(load))
-		return -1;
+	if (fclass->header) {
+		if (fclass->header(load) ||
+			!vips_object_sanity(VIPS_OBJECT(load->out)))
+			return -1;
+	}
 
 	/* If there's no ->load() method then the header read has done
 	 * everything. Otherwise, it's just set fields and we must also
@@ -1383,17 +1401,6 @@ vips_foreign_save_new_from_string(const char *string)
 }
 
 /* Apply a set of saveable flags.
- *
- *  - unpack rad and labq
- *	- if the saver supports mono and we have a mono-looking image, we are done
- *	- if the saver supports CMYK and we have a CMYK-looking image, we are done
- *	- if this is a CMYK-looking image, import to XYZ
- *	- if the saver supports rgb, go to rgb
- *	- if the saver supports cmyk, go to cmyk
- *	- if the saver supports mono, go to mono
- *
- * we output 16 bit images if the source is 16 bits ... a later stage
- * uses the format[] table to cut this down to the size the saver wants
  */
 static int
 vips_foreign_apply_saveable(VipsImage *in, VipsImage **ready,
@@ -1409,12 +1416,18 @@ vips_foreign_apply_saveable(VipsImage *in, VipsImage **ready,
 	 */
 	g_object_ref(in);
 
+	/* Early exit phase.
+	 */
+
 	/* ANY? we are done.
 	 */
 	if (saveable == VIPS_FOREIGN_SAVEABLE_ANY) {
 		*ready = in;
 		return 0;
 	}
+
+	/* Preprocessing for all images phase.
+	 */
 
 	/* If this is VIPS_CODING_LABQ, we can go straight to RGB.
 	 */
@@ -1439,8 +1452,77 @@ vips_foreign_apply_saveable(VipsImage *in, VipsImage **ready,
 		in = out;
 	}
 
+	/* If this saver supports CICP and this looks like a UHDR image,
+	 * transform to scRGB.
+	 */
+	if ((saveable & VIPS_FOREIGN_SAVEABLE_CICP) &&
+		vips__image_is_uhdr(in) &&
+		in->Type == VIPS_INTERPRETATION_sRGB) {
+
+		if (vips_UHDR2scRGB(in, &out, NULL)) {
+			g_object_unref(in);
+			return -1;
+		}
+		g_object_unref(in);
+		in = out;
+	}
+
+	/* Pick an exit path phase.
+	 */
+
+	/* If this saver supports scRGB and we have an scRGB image that hasn't
+	 * come from uhdr, we are done.
+	 */
+	if ((saveable & VIPS_FOREIGN_SAVEABLE_scRGB) &&
+		in->Type == VIPS_INTERPRETATION_scRGB &&
+		!vips__image_is_uhdr(in)) {
+		*ready = in;
+		return 0;
+	}
+
+	/* If this saver supports CICP and we have an scRGB image,
+	 * transform to CICP and we are done.
+	 */
+	if ((saveable & VIPS_FOREIGN_SAVEABLE_CICP) &&
+		in->Type == VIPS_INTERPRETATION_scRGB) {
+		if (vips_scRGB2CICP(in, &out,
+			"transfer-characteristics", VIPS_CICP_TRANSFER_PQ,
+			"colour-primaries", VIPS_CICP_COLOUR_PRIMARIES_BT2020,
+			"depth", 16,
+			NULL)) {
+			g_object_unref(in);
+			return -1;
+		}
+		g_object_unref(in);
+		in = out;
+
+		/* Any ICC profile will now be useless.
+		 */
+		if (vips_copy(in, &out, NULL)) {
+			g_object_unref(in);
+			return -1;
+		}
+		g_object_unref(in);
+		in = out;
+		vips_image_remove(in, VIPS_META_ICC_NAME);
+
+		*ready = in;
+		return 0;
+	}
+
+	/* If this save supports scRGB and we have scRGB, we are done.
+	 */
+	if ((saveable & VIPS_FOREIGN_SAVEABLE_scRGB) &&
+		in->Type == VIPS_INTERPRETATION_scRGB &&
+		in->Bands >= 3) {
+		*ready = in;
+		return 0;
+	}
+
 	/* If this is a mono-ish looking image and our saver supports mono, we
-	 * are done. We are not too strict about what a mono image is! We need to
+	 * are done.
+	 *
+	 * We are not too strict about what a mono image is! We need to
 	 * work for things like "extract_band 1" on an RGB image.
 	 */
 	if ((saveable & VIPS_FOREIGN_SAVEABLE_MONO) &&
@@ -1472,11 +1554,11 @@ vips_foreign_apply_saveable(VipsImage *in, VipsImage **ready,
 		in = out;
 	}
 
-	/* If the saver supports RGB, go to RGB, or RGB16 if this is a ushort
-	 * source.
+	/* If the saver supports RGB, go to RGB, or RGB16 if
+	 * this is a RGB16 source.
 	 */
-	if (saveable & VIPS_FOREIGN_SAVEABLE_RGB) {
-		interpretation = sixteenbit ?
+	if ((saveable & VIPS_FOREIGN_SAVEABLE_RGB)) {
+		interpretation = in->Type == VIPS_INTERPRETATION_RGB16 ?
 			VIPS_INTERPRETATION_RGB16 : VIPS_INTERPRETATION_sRGB;
 
 		if (vips_colourspace(in, &out, interpretation, NULL)) {
@@ -1535,8 +1617,8 @@ vips_foreign_apply_saveable(VipsImage *in, VipsImage **ready,
  */
 int
 vips__foreign_convert_saveable(VipsImage *in, VipsImage **ready,
-	VipsForeignSaveable saveable, VipsBandFormat *format, VipsForeignCoding coding,
-	VipsArrayDouble *background)
+	VipsForeignSaveable saveable, VipsBandFormat *format,
+	VipsForeignCoding coding, VipsArrayDouble *background)
 {
 	VipsImage *out;
 
@@ -1561,7 +1643,7 @@ vips__foreign_convert_saveable(VipsImage *in, VipsImage **ready,
 	 * format, we have nothing to do.
 	 */
 	if (in->Coding == VIPS_CODING_NONE &&
-		(saveable == VIPS_FOREIGN_SAVEABLE_ANY) &&
+		saveable == VIPS_FOREIGN_SAVEABLE_ANY &&
 		format[in->BandFmt] == in->BandFmt) {
 		*ready = in;
 		return 0;
@@ -1595,51 +1677,34 @@ vips__foreign_convert_saveable(VipsImage *in, VipsImage **ready,
 		in = out;
 	}
 
-	/* There might be more than one alpha ... drop any remaining excess
-	 * bands.
+	/* Drop any remaining excess bands, eg. we might have more than one
+	 * alpha.
 	 */
 	if (in->Coding == VIPS_CODING_NONE) {
-		int max_bands;
-
-		// use a sanity-checked interpretation
-		switch (vips_image_guess_interpretation(in)) {
-		case VIPS_INTERPRETATION_B_W:
-		case VIPS_INTERPRETATION_GREY16:
-			max_bands = 1;
-			break;
-
-		case VIPS_INTERPRETATION_RGB:
-		case VIPS_INTERPRETATION_CMC:
-		case VIPS_INTERPRETATION_LCH:
-		case VIPS_INTERPRETATION_LABS:
-		case VIPS_INTERPRETATION_sRGB:
-		case VIPS_INTERPRETATION_YXY:
-		case VIPS_INTERPRETATION_XYZ:
-		case VIPS_INTERPRETATION_LAB:
-		case VIPS_INTERPRETATION_RGB16:
-		case VIPS_INTERPRETATION_scRGB:
-		case VIPS_INTERPRETATION_HSV:
-			max_bands = 3;
-			break;
-
-		case VIPS_INTERPRETATION_CMYK:
-			max_bands = 4;
-			break;
-
-		default:
-			max_bands = 0;
-			break;
-		}
-
+		// the smallest number of colour bands the saver can handle that
+		// is no larger than the number of bands in the image
+		int bands;
 		if (saveable == VIPS_FOREIGN_SAVEABLE_ANY)
-			max_bands = in->Bands;
-		else if (saveable & VIPS_FOREIGN_SAVEABLE_ALPHA)
-			max_bands += 1;
+			bands = in->Bands;
+		else if ((saveable & VIPS_FOREIGN_SAVEABLE_CMYK) &&
+			in->Bands >= 4)
+			bands = 4;
+		else if ((saveable & VIPS_FOREIGN_SAVEABLE_RGB) &&
+			in->Bands >= 3)
+			bands = 3;
+		else if ((saveable & VIPS_FOREIGN_SAVEABLE_MONO) &&
+			in->Bands >= 1)
+			bands = 1;
+		else
+			bands = in->Bands;
 
-		if (max_bands > 0 &&
-			in->Bands > max_bands) {
+		if ((saveable & VIPS_FOREIGN_SAVEABLE_ALPHA) &&
+			in->Bands > bands)
+			bands += 1;
+
+		if (in->Bands > bands) {
 			if (vips_extract_band(in, &out, 0,
-					"n", max_bands,
+					"n", bands,
 					NULL)) {
 				g_object_unref(in);
 				return -1;
@@ -1711,32 +1776,60 @@ vips__foreign_convert_saveable(VipsImage *in, VipsImage **ready,
 	return 0;
 }
 
+/* What VipsKeep does a metadata item belong to?
+ *
+ * Return 0 (KEEP_NONE) for never remove, ie. an unrecognised field, or
+ * one which is used to control saver behaviour, like "delay" or
+ * "orientation".
+ */
+static VipsForeignKeep
+vips_foreign_get_keep(const char *field)
+{
+	if (g_str_equal(field, VIPS_META_EXIF_NAME) ||
+		// derived from exif
+		vips_isprefix("exif-", field) ||
+		// also comes from exif
+		vips_isprefix("jpeg-thumbnail-data", field))
+		return VIPS_FOREIGN_KEEP_EXIF;
+
+	if (g_str_equal(field, VIPS_META_XMP_NAME))
+		return VIPS_FOREIGN_KEEP_XMP;
+
+	if (g_str_equal(field, VIPS_META_IPTC_NAME))
+		return VIPS_FOREIGN_KEEP_IPTC;
+
+	if (g_str_equal(field, VIPS_META_ICC_NAME))
+		return VIPS_FOREIGN_KEEP_ICC;
+
+	if (vips_isprefix("gainmap", field))
+		return VIPS_FOREIGN_KEEP_GAINMAP;
+
+	/* OTHER is a metadata item that:
+	 *
+	 *	- one or more savers will write to a format
+	 *	- is optional
+	 *	- is not used to control saver behaviour
+	 */
+	if (vips_isprefix("png-comment-", field) ||
+		g_str_equal(field, VIPS_META_IMAGEDESCRIPTION) ||
+		g_str_equal(field, VIPS_META_PHOTOSHOP_NAME) ||
+		vips_isprefix("magickprofile-", field) ||
+		vips_isprefix("magick-", field))
+		return VIPS_FOREIGN_KEEP_OTHER;
+
+	return 0;
+}
+
 static void *
 vips_foreign_save_remove_metadata(VipsImage *image,
 	const char *field, GValue *value, void *user_data)
 {
-	VipsForeignKeep keep = *((VipsForeignKeep *) user_data);
+	VipsForeignKeep keep_mask = *((VipsForeignKeep *) user_data);
+	VipsForeignKeep keep_field = vips_foreign_get_keep(field);
 
-	// we are only interested in metadata
-	if (!vips_isprefix("png-comment-", field) &&
-		!vips_isprefix("magickprofile-", field) &&
-		strcmp(field, VIPS_META_IMAGEDESCRIPTION) != 0 &&
-		!g_str_has_suffix(field, "-data"))
-		return NULL;
-
-	if ((strcmp(field, VIPS_META_EXIF_NAME) == 0 &&
-			(keep & VIPS_FOREIGN_KEEP_EXIF)) ||
-		(strcmp(field, VIPS_META_XMP_NAME) == 0 &&
-			(keep & VIPS_FOREIGN_KEEP_XMP)) ||
-		(strcmp(field, VIPS_META_IPTC_NAME) == 0 &&
-			(keep & VIPS_FOREIGN_KEEP_IPTC)) ||
-		(strcmp(field, VIPS_META_ICC_NAME) == 0 &&
-			(keep & VIPS_FOREIGN_KEEP_ICC)) ||
-		(keep & VIPS_FOREIGN_KEEP_OTHER))
-		return NULL;
-
-	if (!vips_image_remove(image, field))
-		return image;
+	if (keep_field &&
+		!(keep_mask & keep_field))
+		vips_image_remove(image, field);
 
 	return NULL;
 }
@@ -2358,8 +2451,8 @@ vips_heifload_source(VipsSource *source, VipsImage **out, ...)
  *
  * Set @lossless `TRUE` to switch to lossless compression.
  *
- * Use @compression to set the compression format e.g. HEVC, AVC, AV1 to use. It defaults to AV1
- * if the target filename ends with ".avif", otherwise HEVC.
+ * Use @compression to set the compression format e.g. HEVC, AVC, AV1 to use.
+ * It defaults to AV1 if the target filename ends with ".avif", otherwise HEVC.
  *
  * Use @effort to control the CPU effort spent improving compression.
  * This is currently only applicable to AV1 encoders. Defaults to 4, 0 is
@@ -2373,6 +2466,11 @@ vips_heifload_source(VipsSource *source, VipsImage **out, ...)
  *
  * Use @encoder to set the encode library to use, e.g. aom, SVT-AV1, rav1e etc.
  *
+ * Use @tune to pass a set of tuning parameters to the encoder, see the
+ * libheif documentation.
+ *
+ * Use @options to pass comma-separated key=value pairs to the encoder.
+ *
  * ::: tip "Optional arguments"
  *     * @Q: `gint`, quality factor
  *     * @bitdepth: `gint`, set write bit depth to 8, 10, or 12 bits
@@ -2380,8 +2478,10 @@ vips_heifload_source(VipsSource *source, VipsImage **out, ...)
  *     * @compression: [enum@ForeignHeifCompression], write with this
  *       compression
  *     * @effort: `gint`, encoding effort
- *     * @subsample_mode: [class@Foreign]Subsample, chroma subsampling mode
- *     * @encoder: [class@Foreign]HeifEncoder, select encoder to use
+ *     * @subsample_mode: [enum@ForeignSubsample], chroma subsampling mode
+ *     * @encoder: [enum@ForeignHeifEncoder], select encoder to use
+ *     * @tune: `gchararray`, encoder tuning parameters
+ *     * @options: `gchararray`, encoder-specific options
  *
  * ::: seealso
  *     [method@Image.write_to_file], [ctor@Image.heifload].
@@ -2421,8 +2521,10 @@ vips_heifsave(VipsImage *in, const char *filename, ...)
  *     * @compression: [enum@ForeignHeifCompression], write with this
  *       compression
  *     * @effort: `gint`, encoding effort
- *     * @subsample_mode: [class@Foreign]Subsample, chroma subsampling mode
- *     * @encoder: [class@Foreign]HeifEncoder, select encoder to use
+ *     * @subsample_mode: [enum@ForeignSubsample], chroma subsampling mode
+ *     * @encoder: [enum@ForeignHeifEncoder], select encoder to use
+ *     * @tune: `gchararray`, encoder tuning parameters
+ *     * @options: `gchararray`, encoder-specific options
  *
  * ::: seealso
  *     [method@Image.heifsave], [method@Image.write_to_file].
@@ -2472,8 +2574,10 @@ vips_heifsave_buffer(VipsImage *in, void **buf, size_t *len, ...)
  *     * @compression: [enum@ForeignHeifCompression], write with this
  *       compression
  *     * @effort: `gint`, encoding effort
- *     * @subsample_mode: [class@Foreign]Subsample, chroma subsampling mode
- *     * @encoder: [class@Foreign]HeifEncoder, select encoder to use
+ *     * @subsample_mode: [enum@ForeignSubsample], chroma subsampling mode
+ *     * @encoder: [enum@ForeignHeifEncoder], select encoder to use
+ *     * @tune: `gchararray`, encoder tuning parameters
+ *     * @options: `gchararray`, encoder-specific options
  *
  * ::: seealso
  *     [method@Image.heifsave], [method@Image.write_to_target].
@@ -2582,10 +2686,9 @@ vips_jxlload_source(VipsSource *source, VipsImage **out, ...)
  * @filename: file to write to
  * @...: `NULL`-terminated list of optional named arguments
  *
- * Write a VIPS image to a file in JPEG-XL format.
- *
- * The JPEG-XL loader and saver are experimental features and may change
- * in future libvips versions.
+ * Write a VIPS image to a file in JPEG-XL format. The image can be unsigned
+ * 8 or 16-bit integer, or float. Use @bitdepth for fine control of the image
+ * bitdepth.
  *
  * @tier sets the overall decode speed the encoder will target. Minimum is 0
  * (highest quality), and maximum is 4 (lowest quality). Default is 0.
@@ -2597,7 +2700,13 @@ vips_jxlload_source(VipsSource *source, VipsImage **out, ...)
  * As a convenience, you can also use @Q to set @distance. @Q uses
  * approximately the same scale as regular JPEG.
  *
+ * @bitdepth sets the bitdepth to save at. It defaults to the full range of
+ * the image numeric type, but can be set lower. It has no effect on float
+ * images.
+ *
  * Set @lossless to enable lossless compression.
+ *
+ * Set @interlace or @progressive to enable progressive encoding.
  *
  * ::: tip "Optional arguments"
  *     * @tier: `gint`, decode speed tier
@@ -2605,6 +2714,9 @@ vips_jxlload_source(VipsSource *source, VipsImage **out, ...)
  *     * @effort: `gint`, encoding effort
  *     * @lossless: `gboolean`, enables lossless compression
  *     * @Q: `gint`, quality setting
+ *     * @bitdepth: `gint`, image bitdepth
+ *     * @interlace: `gboolean`, enables progressive encoding
+ *     * @progressive: `gboolean`, alias of @interlace
  *
  * Returns: 0 on success, -1 on error.
  */
@@ -2636,6 +2748,8 @@ vips_jxlsave(VipsImage *in, const char *filename, ...)
  *     * @effort: `gint`, encoding effort
  *     * @lossless: `gboolean`, enables lossless compression
  *     * @Q: `gint`, quality setting
+ *     * @interlace: `gboolean`, enables progressive encoding
+ *     * @progressive: `gboolean`, alias of @interlace
  *
  * ::: seealso
  *     [method@Image.jxlsave], [method@Image.write_to_target].
@@ -2684,6 +2798,8 @@ vips_jxlsave_buffer(VipsImage *in, void **buf, size_t *len, ...)
  *     * @effort: `gint`, encoding effort
  *     * @lossless: `gboolean`, enables lossless compression
  *     * @Q: `gint`, quality setting
+ *     * @interlace: `gboolean`, enables progressive encoding
+ *     * @progressive: `gboolean`, alias of @interlace
  *
  * ::: seealso
  *     [method@Image.jxlsave], [method@Image.write_to_target].
@@ -2730,6 +2846,9 @@ vips_jxlsave_target(VipsImage *in, VipsTarget *target, ...)
  *
  * Use @password to supply a decryption password.
  *
+ * When using pdfium, the region of a page to render can be selected with
+ * @page_box, defaulting to the crop box.
+ *
  * The operation fills a number of header fields with metadata, for example
  * "pdf-author". They may be useful.
  *
@@ -2742,6 +2861,7 @@ vips_jxlsave_target(VipsImage *in, VipsTarget *target, ...)
  *     * @dpi: `gdouble`, render at this DPI
  *     * @scale: `gdouble`, scale render by this factor
  *     * @background: [struct@ArrayDouble], background colour
+ *     * @page_box: [enum@ForeignPdfPageBox], use this page box (pdfium only)
  *
  * ::: seealso
  *     [ctor@Image.new_from_file], [ctor@Image.magickload].
@@ -2780,6 +2900,7 @@ vips_pdfload(const char *filename, VipsImage **out, ...)
  *     * @dpi: `gdouble`, render at this DPI
  *     * @scale: `gdouble`, scale render by this factor
  *     * @background: [struct@ArrayDouble], background colour
+ *     * @page_box: [enum@ForeignPdfPageBox], use this page box (pdfium only)
  *
  * ::: seealso
  *     [ctor@Image.pdfload].
@@ -2820,6 +2941,7 @@ vips_pdfload_buffer(void *buf, size_t len, VipsImage **out, ...)
  *     * @dpi: `gdouble`, render at this DPI
  *     * @scale: `gdouble`, scale render by this factor
  *     * @background: [struct@ArrayDouble], background colour
+ *     * @page_box: [enum@ForeignPdfPageBox], use this page box (pdfium only)
  *
  * ::: seealso
  *     [ctor@Image.pdfload]
@@ -2949,6 +3071,13 @@ vips_foreign_operation_init(void)
 	extern GType vips_foreign_save_pfm_target_get_type(void);
 	extern GType vips_foreign_save_pnm_target_get_type(void);
 
+	extern GType vips_foreign_load_qoi_file_get_type(void);
+	extern GType vips_foreign_load_qoi_buffer_get_type(void);
+	extern GType vips_foreign_load_qoi_source_get_type(void);
+	extern GType vips_foreign_save_qoi_file_get_type(void);
+	extern GType vips_foreign_save_qoi_buffer_get_type(void);
+	extern GType vips_foreign_save_qoi_target_get_type(void);
+
 	extern GType vips_foreign_load_png_file_get_type(void);
 	extern GType vips_foreign_load_png_buffer_get_type(void);
 	extern GType vips_foreign_load_png_source_get_type(void);
@@ -3009,8 +3138,10 @@ vips_foreign_operation_init(void)
 
 	extern GType vips_foreign_load_magick_file_get_type(void);
 	extern GType vips_foreign_load_magick_buffer_get_type(void);
+	extern GType vips_foreign_load_magick_source_get_type(void);
 	extern GType vips_foreign_load_magick7_file_get_type(void);
 	extern GType vips_foreign_load_magick7_buffer_get_type(void);
+	extern GType vips_foreign_load_magick7_source_get_type(void);
 
 	extern GType vips_foreign_save_magick_file_get_type(void);
 	extern GType vips_foreign_save_magick_buffer_get_type(void);
@@ -3073,6 +3204,18 @@ vips_foreign_operation_init(void)
 	extern GType vips_foreign_save_cgif_buffer_get_type(void);
 	extern GType vips_foreign_save_cgif_target_get_type(void);
 
+	extern GType vips_foreign_load_dcraw_file_get_type(void);
+	extern GType vips_foreign_load_dcraw_buffer_get_type(void);
+	extern GType vips_foreign_load_dcraw_source_get_type(void);
+
+	extern GType vips_foreign_load_uhdr_file_get_type(void);
+	extern GType vips_foreign_load_uhdr_buffer_get_type(void);
+	extern GType vips_foreign_load_uhdr_source_get_type(void);
+
+	extern GType vips_foreign_save_uhdr_file_get_type(void);
+	extern GType vips_foreign_save_uhdr_buffer_get_type(void);
+	extern GType vips_foreign_save_uhdr_target_get_type(void);
+
 	vips_foreign_load_csv_file_get_type();
 	vips_foreign_load_csv_source_get_type();
 	vips_foreign_save_csv_file_get_type();
@@ -3109,6 +3252,15 @@ vips_foreign_operation_init(void)
 	vips_foreign_save_pfm_target_get_type();
 	vips_foreign_save_pnm_target_get_type();
 #endif /*HAVE_PPM*/
+
+#ifdef HAVE_QOI
+	vips_foreign_load_qoi_file_get_type();
+	vips_foreign_load_qoi_buffer_get_type();
+	vips_foreign_load_qoi_source_get_type();
+	vips_foreign_save_qoi_file_get_type();
+	vips_foreign_save_qoi_buffer_get_type();
+	vips_foreign_save_qoi_target_get_type();
+#endif /*HAVE_QOI*/
 
 #ifdef HAVE_RADIANCE
 	vips_foreign_load_rad_file_get_type();
@@ -3160,6 +3312,22 @@ vips_foreign_operation_init(void)
 	vips_foreign_load_nsgif_buffer_get_type();
 	vips_foreign_load_nsgif_source_get_type();
 #endif /*HAVE_NSGIF*/
+
+#ifdef HAVE_LIBRAW
+	vips_foreign_load_dcraw_file_get_type();
+	vips_foreign_load_dcraw_buffer_get_type();
+	vips_foreign_load_dcraw_source_get_type();
+#endif /*HAVE_LIBRAW*/
+
+#ifdef HAVE_UHDR
+	vips_foreign_load_uhdr_file_get_type();
+	vips_foreign_load_uhdr_buffer_get_type();
+	vips_foreign_load_uhdr_source_get_type();
+
+	vips_foreign_save_uhdr_file_get_type();
+	vips_foreign_save_uhdr_buffer_get_type();
+	vips_foreign_save_uhdr_target_get_type();
+#endif /*HAVE_UHDR*/
 
 #ifdef HAVE_CGIF
 	vips_foreign_save_cgif_file_get_type();
@@ -3233,11 +3401,13 @@ vips_foreign_operation_init(void)
 #ifdef HAVE_MAGICK6
 	vips_foreign_load_magick_file_get_type();
 	vips_foreign_load_magick_buffer_get_type();
+	vips_foreign_load_magick_source_get_type();
 #endif /*HAVE_MAGICK6*/
 
 #ifdef HAVE_MAGICK7
 	vips_foreign_load_magick7_file_get_type();
 	vips_foreign_load_magick7_buffer_get_type();
+	vips_foreign_load_magick7_source_get_type();
 #endif /*HAVE_MAGICK7*/
 #endif /*defined(ENABLE_MAGICKLOAD) && !defined(MAGICK_MODULE)*/
 

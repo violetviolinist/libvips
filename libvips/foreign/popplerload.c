@@ -158,6 +158,10 @@ typedef struct _VipsForeignLoadPdf {
 	 */
 	VipsPel *ink;
 
+	/* Render this page box, currently only crop is supported.
+	 */
+	VipsForeignPdfPageBox page_box;
+
 } VipsForeignLoadPdf;
 
 typedef struct _VipsForeignLoadPdfClass {
@@ -264,7 +268,6 @@ static int n_metadata = VIPS_NUMBER(vips_foreign_load_pdf_metadata);
 static int
 vips_foreign_load_pdf_set_image(VipsForeignLoadPdf *pdf, VipsImage *out)
 {
-	int i;
 	double res;
 
 #ifdef DEBUG
@@ -276,7 +279,7 @@ vips_foreign_load_pdf_set_image(VipsForeignLoadPdf *pdf, VipsImage *out)
 	vips_image_set_int(out, "pdf-n_pages", pdf->n_pages);
 	vips_image_set_int(out, VIPS_META_N_PAGES, pdf->n_pages);
 
-	for (i = 0; i < n_metadata; i++) {
+	for (int i = 0; i < n_metadata; i++) {
 		VipsForeignLoadPdfMetadata *metadata =
 			&vips_foreign_load_pdf_metadata[i];
 
@@ -312,7 +315,6 @@ vips_foreign_load_pdf_header(VipsForeignLoad *load)
 	VipsForeignLoadPdf *pdf = VIPS_FOREIGN_LOAD_PDF(load);
 
 	int top;
-	int i;
 
 #ifdef DEBUG
 	printf("vips_foreign_load_pdf_header: %p\n", pdf);
@@ -337,45 +339,60 @@ vips_foreign_load_pdf_header(VipsForeignLoad *load)
 	if (!(pdf->pages = VIPS_ARRAY(pdf, pdf->n, VipsRect)))
 		return -1;
 
+	if (pdf->page_box != VIPS_FOREIGN_PDF_PAGE_BOX_CROP)
+		g_warning("only crop page box is supported");
+
 	top = 0;
 	pdf->image.left = 0;
 	pdf->image.top = 0;
 	pdf->image.width = 0;
 	pdf->image.height = 0;
-	for (i = 0; i < pdf->n; i++) {
+	for (int i = 0; i < pdf->n; i++) {
 		double width;
 		double height;
 
 		if (vips_foreign_load_pdf_get_page(pdf, pdf->page_no + i))
 			return -1;
+
 		poppler_page_get_size(pdf->page, &width, &height);
 		pdf->pages[i].left = 0;
 		pdf->pages[i].top = top;
+
 		/* We do round to nearest, in the same way that vips_resize()
 		 * does round to nearest. Without this, things like
 		 * shrink-on-load will break.
 		 */
 		pdf->pages[i].width = rint(width * pdf->total_scale);
 		pdf->pages[i].height = rint(height * pdf->total_scale);
+		if (pdf->pages[i].width < 1 ||
+			pdf->pages[i].height < 1 ||
+			pdf->pages[i].width > VIPS_MAX_COORD ||
+			pdf->pages[i].height > VIPS_MAX_COORD) {
+			vips_error(class->nickname, "%s", _("page size out of range"));
+			return -1;
+		}
 
-		if (pdf->pages[i].width > pdf->image.width)
-			pdf->image.width = pdf->pages[i].width;
-		pdf->image.height += pdf->pages[i].height;
+		pdf->image.width = VIPS_MAX(pdf->image.width, pdf->pages[i].width);
+
+		gint64 new_height = pdf->image.height + pdf->pages[i].height;
+		if (new_height > VIPS_MAX_COORD) {
+			vips_error(class->nickname, "%s", _("page size out of range"));
+			return -1;
+		}
+		pdf->image.height = new_height;
 
 		top += pdf->pages[i].height;
 	}
 
-	/* If all pages are the same height, we can tag this as a toilet roll
-	 * image.
+	/* If all pages are the same height (and there's more than 1), we can tag
+	 * this as a toilet roll image.
 	 */
+	int i;
 	for (i = 1; i < pdf->n; i++)
 		if (pdf->pages[i].height != pdf->pages[0].height)
 			break;
-
-	/* Only set page-height if we have more than one page, or this could
-	 * accidentally turn into an animated image later.
-	 */
-	if (pdf->n > 1)
+	if (pdf->n == i &&
+		pdf->n > 1)
 		vips_image_set_int(load->out,
 			VIPS_META_PAGE_HEIGHT, pdf->pages[0].height);
 
@@ -411,9 +428,8 @@ vips_foreign_load_pdf_generate(VipsRegion *out_region,
 	VipsForeignLoadPdf *pdf = VIPS_FOREIGN_LOAD_PDF(a);
 	VipsRect *r = &out_region->valid;
 
-	int top;
 	int i;
-	int y;
+	int top;
 
 	/*
 	printf("vips_foreign_load_pdf_generate: "
@@ -469,7 +485,7 @@ vips_foreign_load_pdf_generate(VipsRegion *out_region,
 
 	/* Cairo makes pre-multipled BRGA, we must byteswap and unpremultiply.
 	 */
-	for (y = 0; y < r->height; y++) {
+	for (int y = 0; y < r->height; y++) {
 		guint32 *scanline =
 			(guint32 *) VIPS_REGION_ADDR(out_region, r->left, r->top + y);
 
@@ -580,6 +596,14 @@ vips_foreign_load_pdf_class_init(VipsForeignLoadPdfClass *class)
 		VIPS_ARGUMENT_OPTIONAL_INPUT,
 		G_STRUCT_OFFSET(VipsForeignLoadPdf, password),
 		NULL);
+
+	VIPS_ARG_ENUM(class, "page_box", 26,
+		_("Page box"),
+		_("The region of the page to render"),
+		VIPS_ARGUMENT_OPTIONAL_INPUT,
+		G_STRUCT_OFFSET(VipsForeignLoadPdf, page_box),
+		VIPS_TYPE_FOREIGN_PDF_PAGE_BOX,
+		VIPS_FOREIGN_PDF_PAGE_BOX_CROP);
 }
 
 static void
@@ -590,6 +614,7 @@ vips_foreign_load_pdf_init(VipsForeignLoadPdf *pdf)
 	pdf->n = 1;
 	pdf->current_page = -1;
 	pdf->background = vips_array_double_newv(1, 255.0);
+	pdf->page_box = VIPS_FOREIGN_PDF_PAGE_BOX_CROP;
 }
 
 typedef struct _VipsForeignLoadPdfFile {
@@ -662,8 +687,7 @@ vips_foreign_load_pdf_file_build(VipsObject *object)
 }
 
 static void
-vips_foreign_load_pdf_file_class_init(
-	VipsForeignLoadPdfFileClass *class)
+vips_foreign_load_pdf_file_class_init(VipsForeignLoadPdfFileClass *class)
 {
 	GObjectClass *gobject_class = G_OBJECT_CLASS(class);
 	VipsObjectClass *object_class = (VipsObjectClass *) class;
@@ -675,7 +699,7 @@ vips_foreign_load_pdf_file_class_init(
 	gobject_class->get_property = vips_object_get_property;
 
 	object_class->nickname = "pdfload";
-	object_class->description = _("load PDF from file");
+	object_class->description = _("load PDF from file (poppler)");
 	object_class->build = vips_foreign_load_pdf_file_build;
 
 	foreign_class->suffs = vips__pdf_suffs;
@@ -701,7 +725,7 @@ typedef struct _VipsForeignLoadPdfBuffer {
 
 	/* Load from a buffer.
 	 */
-	VipsArea *buf;
+	VipsBlob *blob;
 
 } VipsForeignLoadPdfBuffer;
 
@@ -716,10 +740,8 @@ vips_foreign_load_pdf_buffer_build(VipsObject *object)
 	VipsForeignLoadPdf *pdf = VIPS_FOREIGN_LOAD_PDF(object);
 	VipsForeignLoadPdfBuffer *buffer = (VipsForeignLoadPdfBuffer *) pdf;
 
-	if (buffer->buf &&
-		!(pdf->source = vips_source_new_from_memory(
-			  VIPS_AREA(buffer->buf)->data,
-			  VIPS_AREA(buffer->buf)->length)))
+	if (buffer->blob &&
+		!(pdf->source = vips_source_new_from_blob(buffer->blob)))
 		return -1;
 
 	return VIPS_OBJECT_CLASS(vips_foreign_load_pdf_buffer_parent_class)
@@ -727,8 +749,7 @@ vips_foreign_load_pdf_buffer_build(VipsObject *object)
 }
 
 static void
-vips_foreign_load_pdf_buffer_class_init(
-	VipsForeignLoadPdfBufferClass *class)
+vips_foreign_load_pdf_buffer_class_init(VipsForeignLoadPdfBufferClass *class)
 {
 	GObjectClass *gobject_class = G_OBJECT_CLASS(class);
 	VipsObjectClass *object_class = (VipsObjectClass *) class;
@@ -738,7 +759,7 @@ vips_foreign_load_pdf_buffer_class_init(
 	gobject_class->get_property = vips_object_get_property;
 
 	object_class->nickname = "pdfload_buffer";
-	object_class->description = _("load PDF from buffer");
+	object_class->description = _("load PDF from buffer (poppler)");
 	object_class->build = vips_foreign_load_pdf_buffer_build;
 
 	load_class->is_a_buffer = vips__pdf_is_a_buffer;
@@ -747,7 +768,7 @@ vips_foreign_load_pdf_buffer_class_init(
 		_("Buffer"),
 		_("Buffer to load from"),
 		VIPS_ARGUMENT_REQUIRED_INPUT,
-		G_STRUCT_OFFSET(VipsForeignLoadPdfBuffer, buf),
+		G_STRUCT_OFFSET(VipsForeignLoadPdfBuffer, blob),
 		VIPS_TYPE_BLOB);
 }
 
@@ -784,8 +805,7 @@ vips_foreign_load_pdf_source_build(VipsObject *object)
 }
 
 static void
-vips_foreign_load_pdf_source_class_init(
-	VipsForeignLoadPdfSourceClass *class)
+vips_foreign_load_pdf_source_class_init(VipsForeignLoadPdfSourceClass *class)
 {
 	GObjectClass *gobject_class = G_OBJECT_CLASS(class);
 	VipsObjectClass *object_class = (VipsObjectClass *) class;
@@ -796,7 +816,7 @@ vips_foreign_load_pdf_source_class_init(
 	gobject_class->get_property = vips_object_get_property;
 
 	object_class->nickname = "pdfload_source";
-	object_class->description = _("load PDF from source");
+	object_class->description = _("load PDF from source (poppler)");
 	object_class->build = vips_foreign_load_pdf_source_build;
 
 	operation_class->flags |= VIPS_OPERATION_NOCACHE;

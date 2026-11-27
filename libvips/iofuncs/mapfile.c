@@ -77,6 +77,9 @@
 #ifdef HAVE_UNISTD_H
 #include <unistd.h>
 #endif /*HAVE_UNISTD_H*/
+#ifdef HAVE_IO_H
+#include <io.h>
+#endif /*HAVE_IO_H*/
 
 #include <vips/vips.h>
 #include <vips/internal.h>
@@ -86,7 +89,6 @@
 #define S_ISREG(m) (!!(m & _S_IFREG))
 #endif
 #include <windows.h>
-#include <io.h>
 #endif /*G_OS_WIN32*/
 
 #ifdef _MSC_VER
@@ -201,6 +203,14 @@ vips__mmap(int fd, int writeable, size_t length, gint64 offset)
 		/* Can close mapping now ... view stays until UnmapViewOfFile().
 
 			FIXME ... is this a performance problem?
+
+			see https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createfilemappinga
+
+			We should probably have a small cache from hFile -> hMMFile and
+			reuse mappings between vips__mmap calls
+
+			keep a ref count for each mapping and kick the hMMFile out of
+			cache on the final munmap
 
 		 */
 		CloseHandle(hMMFile);

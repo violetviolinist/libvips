@@ -12,17 +12,26 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: "Linux x64 (Ubuntu 24.04) - GCC 14"
-            os: ubuntu-24.04
-            build: { cc: gcc-14, cxx: g++-14, linker: ld, docs: true }
+          - name: "Linux x64 (Ubuntu 26.04) - GCC 15"
+            os: ubuntu-26.04
+            build: { cc: gcc-15, cxx: g++-15, linker: ld }
+            extra_meson_args: -Ddocs=true
 
-          - name: "Linux x64 (Ubuntu 24.04) - Clang 19 with ASan and UBSan"
-            os: ubuntu-24.04
-            build: { cc: clang-19, cxx: clang++-19, linker: ld.lld-19, sanitize: true }
+          - name: "Linux x64 (Ubuntu 26.04) - Clang 22 with ASan and UBSan"
+            os: ubuntu-26.04
+            build: { cc: clang-22, cxx: clang++-22, linker: ld.lld-22, sanitize: 'address,undefined' }
+            extra_meson_args: -Dintrospection=disabled
 
-          - name: "macOS arm64 (14) - Xcode 15"
-            os: macos-14
+          # We cannot reliably test this if GLib is built without TSan instrumentation.
+          #- name: "Linux x64 (Ubuntu 26.04) - Clang 22 with TSan"
+          #  os: ubuntu-26.04
+          #  build: { cc: clang-22, cxx: clang++-22, linker: ld.lld-22, sanitize: 'thread' }
+          #  extra_meson_args: -Dintrospection=disabled
+
+          - name: "macOS arm64 (26) - Xcode 26"
+            os: macos-26
             build: { cc: clang, cxx: clang++, linker: ld.lld }
+            extra_meson_args: -Dintrospection=disabled
 
     env:
       CC: ${{ matrix.build.cc }}
@@ -32,23 +41,24 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Ubuntu dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install \
-            meson gi-docgen pkg-config \
+            meson pkgconf \
+            gi-docgen gobject-introspection \
             libarchive-dev libcfitsio-dev libcgif-dev \
             libexif-dev libexpat1-dev libffi-dev \
             libfftw3-dev libheif-dev libheif-plugin-aomenc \
-            libheif-plugin-x265 libhwy-dev libimagequant-dev \
-            libjpeg-dev libjxl-dev liblcms2-dev \
-            libmatio-dev libnifti-dev libopenexr-dev \
-            libopenjp2-7-dev libopenslide-dev libpango1.0-dev \
-            libpng-dev libpoppler-glib-dev librsvg2-dev \
-            libtiff5-dev libwebp-dev
+            libhwy-dev libimagequant-dev libjpeg-dev \
+            libjxl-dev liblcms2-dev libmatio-dev \
+            libnifti-dev libopenexr-dev libopenjp2-7-dev \
+            libopenslide-dev libpango1.0-dev libpng-dev \
+            libpoppler-glib-dev librsvg2-dev libtiff5-dev \
+            libwebp-dev
 
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
@@ -62,47 +72,56 @@ jobs:
             ninja pkgconf \
             cfitsio cgif fftw fontconfig glib \
             highway jpeg-xl libarchive libexif \
-            libheif libimagequant libmatio librsvg \
-            libspng libtiff little-cms2 mozjpeg \
-            openexr openjpeg openslide pango \
+            libheif libimagequant libmatio libpng \
+            librsvg libtiff libultrahdr little-cms2 \
+            mozjpeg openexr openjpeg openslide pango \
             poppler webp
-
-      - name: Install Clang 19
-        if: runner.os == 'Linux' && matrix.build.cc == 'clang-19'
-        run: sudo apt-get install clang-19 libomp-19-dev lld-19 llvm-19
 
       - name: Prepare macOS environment
         if: runner.os == 'macOS'
         run: |
           echo "PKG_CONFIG_PATH=$(brew --prefix mozjpeg)/lib/pkgconfig:$(brew --prefix libarchive)/lib/pkgconfig:$PKG_CONFIG_PATH" >> $GITHUB_ENV
 
-      - name: Prepare sanitizers
+      - name: Prepare sanitizers environment
         if: matrix.build.sanitize
-        env:
-          LLVM_PREFIX: /usr/lib/llvm-19
         run: |
-          ASAN_DSO=`$CC -print-file-name=libclang_rt.asan-x86_64.so`
-          echo "LDSHARED=$CC -shared" >> $GITHUB_ENV
-          echo "CPPFLAGS=-g -fsanitize=address,undefined -fno-sanitize=function -fno-omit-frame-pointer -fopenmp -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION" >> $GITHUB_ENV
-          echo "LDFLAGS=-g -fsanitize=address,undefined -shared-libasan -fopenmp=libomp" >> $GITHUB_ENV
-          echo "ASAN_DSO=$ASAN_DSO" >> $GITHUB_ENV
+          # FIXME: remove `-DHWY_BROKEN_TARGETS=(HWY_AVX3|HWY_AVX3_DL)` once Highway is updated to 1.4.0
+          # https://github.com/google/highway/issues/2705
+          echo "CPPFLAGS=-g -fno-omit-frame-pointer -fno-sanitize=function -DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION -DHWY_BROKEN_TARGETS=(HWY_AVX3|HWY_AVX3_DL)" >> $GITHUB_ENV
+          echo "LDFLAGS=-g -shared-libsan" >> $GITHUB_ENV
           # Glib is built without -fno-omit-frame-pointer. We need
           # to disable the fast unwinder to get full stacktraces.
           echo "ASAN_OPTIONS=suppressions=${{ github.workspace }}/suppressions/asan.supp:fast_unwind_on_malloc=0:allocator_may_return_null=1" >> $GITHUB_ENV
           echo "LSAN_OPTIONS=suppressions=${{ github.workspace }}/suppressions/lsan.supp:fast_unwind_on_malloc=0" >> $GITHUB_ENV
-          echo "TSAN_OPTIONS=suppressions=${{ github.workspace }}/suppressions/tsan.supp" >> $GITHUB_ENV
+          echo "TSAN_OPTIONS=suppressions=${{ github.workspace }}/suppressions/tsan.supp:halt_on_error=1:print_suppressions=1:ignore_noninstrumented_modules=1" >> $GITHUB_ENV
           # Ensure UBSan issues causes the program to abort.
           echo "UBSAN_OPTIONS=suppressions=${{ github.workspace }}/suppressions/ubsan.supp:halt_on_error=1:abort_on_error=1:print_stacktrace=1" >> $GITHUB_ENV
-          echo "LD_LIBRARY_PATH=$LLVM_PREFIX/lib:`dirname $ASAN_DSO`" >> $GITHUB_ENV
-          echo "$LLVM_PREFIX/bin" >> $GITHUB_PATH
+          echo "$(dirname $($CC -print-prog-name=llvm-symbolizer))" >> $GITHUB_PATH
+          # https://wiki.ubuntu.com/PythonDebugPackages
+          sudo apt-get install python3-dbg
+
+      - name: Prepare ASan/UBSan
+        if: matrix.build.sanitize == 'address,undefined'
+        run: |
+          ASAN_DSO=$($CC -print-file-name=libclang_rt.asan-x86_64.so)
+          echo "SANITIZE_DSO=$ASAN_DSO" >> $GITHUB_ENV
+          echo "LD_LIBRARY_PATH=$(dirname $ASAN_DSO)" >> $GITHUB_ENV
+
+      - name: Prepare TSan
+        if: matrix.build.sanitize == 'thread'
+        run: |
+          TSAN_DSO=$($CC -print-file-name=libclang_rt.tsan-x86_64.so)
+          echo "SANITIZE_DSO=$TSAN_DSO" >> $GITHUB_ENV
+          echo "LD_LIBRARY_PATH=$(dirname $TSAN_DSO)" >> $GITHUB_ENV
 
       - name: Configure libvips
         run:
           meson setup build
             -Ddebug=true
-            -Ddocs=${{ matrix.build.docs && 'true' || 'false' }}
-            -Ddeprecated=false
             -Dmagick=disabled
+            ${{ matrix.extra_meson_args }}
+            -Db_sanitize=${{ matrix.build.sanitize || 'none' }}
+            -Db_lundef=${{ matrix.build.sanitize && 'false' || 'true' }}
           || (cat build/meson-logs/meson-log.txt && exit 1)
 
       - name: Build libvips
@@ -110,7 +129,8 @@ jobs:
 
       - name: Check libvips
         run:
-          meson test -C build
+          # TSan is slow, so disable timeout in test cases
+          meson test -C build --timeout-multiplier=${{ matrix.build.sanitize == 'thread' && '0' || '1' }}
           || (cat build/meson-logs/testlog.txt && exit 1)
 
       - name: Install libvips
@@ -126,5 +146,6 @@ jobs:
       - name: Run test suite
         env:
           VIPS_LEAK: 1
-          LD_PRELOAD: ${{ env.ASAN_DSO }}
-        run: python3 -m pytest -sv --log-cli-level=WARNING test/test-suite
+          LD_PRELOAD: ${{ env.SANITIZE_DSO }}
+          PYTHON: ${{ matrix.build.sanitize && 'python3-dbg' || 'python3' }}
+        run: $PYTHON -m pytest -sv --log-cli-level=WARNING test/test-suite

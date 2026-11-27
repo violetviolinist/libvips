@@ -168,6 +168,8 @@ vips_histogram_build(VipsObject *object)
 	if (hclass->format_table)
 		histogram->out->BandFmt =
 			hclass->format_table[histogram->ready[0]->BandFmt];
+	histogram->out->Bands = histogram->ready[0]->Bands *
+		(vips_band_format_iscomplex(histogram->ready[0]->BandFmt) ? 2 : 1);
 	histogram->out->Type = VIPS_INTERPRETATION_HISTOGRAM;
 
 	if (!(outbuf = vips_malloc(object,
@@ -224,6 +226,7 @@ vips_histogram_operation_init(void)
 	extern GType vips_maplut_get_type(void);
 	extern GType vips_case_get_type(void);
 	extern GType vips_percent_get_type(void);
+	extern GType vips_percent_lum_get_type(void);
 	extern GType vips_hist_cum_get_type(void);
 	extern GType vips_hist_norm_get_type(void);
 	extern GType vips_hist_equal_get_type(void);
@@ -237,6 +240,7 @@ vips_histogram_operation_init(void)
 	vips_maplut_get_type();
 	vips_case_get_type();
 	vips_percent_get_type();
+	vips_percent_lum_get_type();
 	vips_stdif_get_type();
 	vips_hist_cum_get_type();
 	vips_hist_norm_get_type();

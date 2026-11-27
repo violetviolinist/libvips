@@ -41,6 +41,10 @@
  *	- skip colourspace conversion when needed
  * 27/1/24
  *	- make icc profile transforms always write 8 bits
+ * 22/8/25 kleisauke
+ *	- remove seq line cache from thumbnail_image, use hint instead
+ * 6/10/26
+ *	- add dcrawload preview and thumbnail handling
  */
 
 /*
@@ -115,6 +119,8 @@ typedef struct _VipsThumbnail {
 	gboolean auto_rotate;
 	gboolean no_rotate;
 	VipsInteresting crop;
+	int interesting_x;
+	int interesting_y;
 	gboolean linear;
 	char *output_profile;
 	char *input_profile;
@@ -213,6 +219,55 @@ get_int(VipsImage *image, const char *field, int default_value)
 	return default_value;
 }
 
+/* Open the level of a dcrawload image, where 0 is original (slow), 1 is
+ * preview (large blob) and 2 is thumbnail (small blob).
+ *
+ * NULL return means level is missing and is not an error.
+ */
+static VipsImage *
+vips_thumbnail_get_blob(VipsThumbnail *thumbnail, VipsImage *image, int level)
+{
+	const char *field;
+	switch (level) {
+	case 0:
+		g_object_ref(image);
+		return image;
+
+	case 1:
+		field = "jpeg-preview-data";
+		break;
+
+	case 2:
+		field = "jpeg-thumbnail-data";
+		break;
+
+	default:
+		g_assert_not_reached();
+	}
+
+	VipsBlob *blob;
+	if (!vips_image_get_typeof(image, field) ||
+		vips_image_get_blob_value(image, field, &blob))
+		return NULL;
+
+	VipsSource *source;
+	if (!(source = vips_source_new_from_blob(blob)))
+		return NULL;
+
+	VipsImage *out;
+	if (!(out = vips_image_new_from_source(source, "",
+		"access", VIPS_ACCESS_SEQUENTIAL,
+		"fail_on", thumbnail->fail_on,
+		NULL))) {
+		VIPS_UNREF(source);
+		return NULL;
+	}
+
+	VIPS_UNREF(source);
+
+	return out;
+}
+
 static void
 vips_thumbnail_read_header(VipsThumbnail *thumbnail, VipsImage *image)
 {
@@ -237,14 +292,12 @@ vips_thumbnail_read_header(VipsThumbnail *thumbnail, VipsImage *image)
 	/* For openslide, read out the level structure too.
 	 */
 	if (vips_isprefix("VipsForeignLoadOpenslide", thumbnail->loader)) {
-		int level_count;
-		int level;
+		int level_count = VIPS_CLIP(1,
+			get_int(image, "openslide.level-count", 1), MAX_LEVELS);
 
-		level_count = get_int(image, "openslide.level-count", 1);
-		level_count = VIPS_CLIP(1, level_count, MAX_LEVELS);
 		thumbnail->level_count = level_count;
 
-		for (level = 0; level < level_count; level++) {
+		for (int level = 0; level < level_count; level++) {
 			char name[256];
 
 			g_snprintf(name, 256, "openslide.level[%d].width", level);
@@ -252,6 +305,21 @@ vips_thumbnail_read_header(VipsThumbnail *thumbnail, VipsImage *image)
 			g_snprintf(name, 256, "openslide.level[%d].height", level);
 			thumbnail->level_height[level] = get_int(image, name, 0);
 		}
+	}
+
+	if (vips_isprefix("VipsForeignLoadDcRaw", thumbnail->loader)) {
+		for (int i = 0; i < 3; i++) {
+			VipsImage *blob;
+
+			if ((blob = vips_thumbnail_get_blob(thumbnail, image, i))) {
+				thumbnail->level_width[i] = blob->Xsize;
+				thumbnail->level_height[i] = blob->Ysize;
+
+				VIPS_UNREF(blob);
+			}
+		}
+
+		thumbnail->level_count = 3;
 	}
 }
 
@@ -263,18 +331,19 @@ static void
 vips_thumbnail_get_pyramid_page(VipsThumbnail *thumbnail)
 {
 	VipsThumbnailClass *class = VIPS_THUMBNAIL_GET_CLASS(thumbnail);
-	int i;
 
 #ifdef DEBUG
 	printf("vips_thumbnail_get_pyramid_page:\n");
 #endif /*DEBUG*/
 
-	/* Single-page docs can't be pyramids.
+	/* Single-page docs can't be pyramids, more than 30 levels will int
+	 * overflow.
 	 */
-	if (thumbnail->n_pages < 2)
+	if (thumbnail->n_pages < 2 ||
+		thumbnail->n_pages > 29)
 		return;
 
-	for (i = 0; i < thumbnail->n_pages; i++) {
+	for (int i = 0; i < thumbnail->n_pages; i++) {
 		VipsImage *page;
 		int level_width;
 		int level_height;
@@ -306,8 +375,11 @@ vips_thumbnail_get_pyramid_page(VipsThumbnail *thumbnail)
 	/* Now set level_count. This signals that we've found a pyramid.
 	 */
 #ifdef DEBUG
-	printf("vips_thumbnail_get_pyramid_page: %d layer pyramid detected\n",
-		thumbnail->n_pages);
+	printf("vips_thumbnail_get_pyramid_page: "
+		"%d layer pyramid detected\n", thumbnail->n_pages);
+	for (int i = 0; i < thumbnail->n_pages; i++)
+		printf("  %d - %d x %d\n",
+			i, thumbnail->level_width[i], thumbnail->level_height[i]);
 #endif /*DEBUG*/
 	thumbnail->level_count = thumbnail->n_pages;
 }
@@ -320,13 +392,18 @@ static void
 vips_thumbnail_get_tiff_pyramid_subifd(VipsThumbnail *thumbnail)
 {
 	VipsThumbnailClass *class = VIPS_THUMBNAIL_GET_CLASS(thumbnail);
-	int i;
 
 #ifdef DEBUG
 	printf("vips_thumbnail_get_tiff_pyramid_subifd:\n");
 #endif /*DEBUG*/
 
-	for (i = 0; i < thumbnail->n_subifds; i++) {
+	/* Very small pyramids are useless, large ones int overflow.
+	 */
+	if (thumbnail->n_subifds < 1 ||
+		thumbnail->n_subifds > 28)
+		return;
+
+	for (int i = 0; i < thumbnail->n_subifds; i++) {
 		VipsImage *page;
 		int level_width;
 		int level_height;
@@ -361,8 +438,7 @@ vips_thumbnail_get_tiff_pyramid_subifd(VipsThumbnail *thumbnail)
 	 */
 #ifdef DEBUG
 	printf("vips_thumbnail_get_tiff_pyramid_subifd: "
-		   "%d layer pyramid detected\n",
-		thumbnail->n_subifds);
+		   "%d layer pyramid detected\n", thumbnail->n_subifds);
 #endif /*DEBUG*/
 	thumbnail->level_count = thumbnail->n_subifds;
 }
@@ -459,24 +535,19 @@ vips_thumbnail_calculate_common_shrink(VipsThumbnail *thumbnail,
 {
 	double hshrink;
 	double vshrink;
-	double shrink;
-
 	vips_thumbnail_calculate_shrink(thumbnail, width, height,
 		&hshrink, &vshrink);
 
-	shrink = VIPS_MIN(hshrink, vshrink);
-
-	return shrink;
+	return VIPS_MIN(hshrink, vshrink);
 }
 
 /* Find the best jpeg preload shrink.
  */
 static int
-vips_thumbnail_find_jpegshrink(VipsThumbnail *thumbnail,
-	int width, int height)
+vips_thumbnail_find_jpegshrink(VipsThumbnail *thumbnail, int width, int height)
 {
-	double shrink = vips_thumbnail_calculate_common_shrink(thumbnail,
-		width, height);
+	double shrink =
+		vips_thumbnail_calculate_common_shrink(thumbnail, width, height);
 
 	/* We can't use pre-shrunk images in linear mode. libjpeg shrinks in Y
 	 * (of YCbCR), not linear space.
@@ -502,32 +573,42 @@ vips_thumbnail_find_jpegshrink(VipsThumbnail *thumbnail,
 }
 
 /* Find the best pyramid (openslide, tiff, etc.) level.
+ *
+ * We assume that levels are high-quality shrinks and we do not need to take a
+ * level below, as we must for JPEG.
+ *
+ * Levels can be empty (width | height zero).
  */
 static int
-vips_thumbnail_find_pyrlevel(VipsThumbnail *thumbnail,
-	int width, int height)
+vips_thumbnail_find_pyrlevel(VipsThumbnail *thumbnail, int width, int height)
 {
-	int level;
-
 	g_assert(thumbnail->level_count > 0);
 	g_assert(thumbnail->level_count <= MAX_LEVELS);
 
-	for (level = thumbnail->level_count - 1; level >= 0; level--)
-		if (vips_thumbnail_calculate_common_shrink(thumbnail,
+	for (int level = thumbnail->level_count - 1; level >= 0; level--) {
+		if (!thumbnail->level_width[level] ||
+			!thumbnail->level_height[level])
+			continue;
+
+		double shrink = vips_thumbnail_calculate_common_shrink(thumbnail,
 				thumbnail->level_width[level],
-				thumbnail->level_height[level]) >= 1.0)
+				thumbnail->level_height[level]);
+
+		// not >=, shrink can clip to 1.0
+		if (shrink > 1.0)
 			return level;
+	}
 
 	return 0;
 }
 
-/* Open the image, returning the best version for thumbnailing.
+/* Open the image, returning the best version for this thumbnail size.
  *
  * For example, libjpeg supports fast shrink-on-read, so if we have a JPEG,
  * we can ask VIPS to load a lower resolution version.
  */
 static VipsImage *
-vips_thumbnail_open(VipsThumbnail *thumbnail)
+vips_thumbnail_get_level(VipsThumbnail *thumbnail)
 {
 	VipsThumbnailClass *class = VIPS_THUMBNAIL_GET_CLASS(thumbnail);
 
@@ -581,22 +662,30 @@ vips_thumbnail_open(VipsThumbnail *thumbnail)
 	if (vips_isprefix("VipsForeignLoadHeif", thumbnail->loader))
 		vips_thumbnail_get_heif_thumb_info(thumbnail);
 
-	/* We read the openslide level structure in
+	/* We read the openslide level structure and the dcrawload metadata in
 	 * vips_thumbnail_read_header().
 	 */
 
 	factor = 1.0;
 
-	if (vips_isprefix("VipsForeignLoadJpeg", thumbnail->loader))
+	if (vips_isprefix("VipsForeignLoadJpeg", thumbnail->loader) ||
+		vips_isprefix("VipsForeignLoadUhdr", thumbnail->loader)) {
 		factor = vips_thumbnail_find_jpegshrink(thumbnail,
 			thumbnail->input_width, thumbnail->input_height);
+		g_info("loading with factor %g pre-shrink", factor);
+	}
 	else if (vips_isprefix("VipsForeignLoadTiff", thumbnail->loader) ||
 		vips_isprefix("VipsForeignLoadJp2k", thumbnail->loader) ||
-		vips_isprefix("VipsForeignLoadOpenslide", thumbnail->loader)) {
-		if (thumbnail->level_count > 0)
+		vips_isprefix("VipsForeignLoadOpenslide", thumbnail->loader) ||
+		vips_isprefix("VipsForeignLoadDcRaw", thumbnail->loader)) {
+		if (thumbnail->level_count > 0) {
 			factor = vips_thumbnail_find_pyrlevel(thumbnail,
 				thumbnail->input_width,
 				thumbnail->input_height);
+			g_info("loading pyramid page %g", factor);
+		}
+		else
+			g_info("loading with factor %g pre-shrink", factor);
 	}
 	else if (vips_isprefix("VipsForeignLoadWebp", thumbnail->loader)) {
 		factor = vips_thumbnail_calculate_common_shrink(thumbnail,
@@ -606,12 +695,17 @@ vips_thumbnail_open(VipsThumbnail *thumbnail)
 		/* Avoid upsizing via libwebp.
 		 */
 		factor = VIPS_MAX(1.0, factor);
+
+		g_info("loading with factor %g pre-shrink", factor);
 	}
 	else if (vips_isprefix("VipsForeignLoadPdf", thumbnail->loader) ||
-		vips_isprefix("VipsForeignLoadSvg", thumbnail->loader))
+		vips_isprefix("VipsForeignLoadSvg", thumbnail->loader)) {
 		factor = vips_thumbnail_calculate_common_shrink(thumbnail,
 			thumbnail->input_width,
 			thumbnail->page_height);
+
+		g_info("loading with factor %g pre-shrink", factor);
+	}
 	else if (vips_isprefix("VipsForeignLoadHeif", thumbnail->loader)) {
 		/* 'factor' is a gboolean which enables thumbnail load instead
 		 * of image load.
@@ -628,9 +722,12 @@ vips_thumbnail_open(VipsThumbnail *thumbnail)
 			thumbnail->heif_thumbnail_height);
 
 		factor = shrink_factor > 1.0 ? 1 : 0;
-	}
 
-	g_info("loading with factor %g pre-shrink", factor);
+		if (factor == 1)
+			g_info("selected HEIF thumbnail for shrinking");
+		else
+			g_info("selected main HEIF image for shrinking");
+	}
 
 	if (!(im = class->open(thumbnail, factor)))
 		return NULL;
@@ -640,29 +737,51 @@ vips_thumbnail_open(VipsThumbnail *thumbnail)
 	return im;
 }
 
+/* Crop the same window from every page of an image and rejoin.
+ *
+ * left/top are relative to a page, not to the whole stack.
+ */
+static VipsImage *
+vips_thumbnail_crop_pages(VipsObject *object, VipsImage *in,
+	int left, int top, int width, int height, int page_height, int n_pages)
+{
+	VipsImage **pages = (VipsImage **) vips_object_local_array(object, n_pages);
+
+	VipsImage *out;
+
+	for (int i = 0; i < n_pages; i++)
+		if (vips_crop(in, &pages[i],
+				left, i * page_height + top, width, height, NULL))
+			return NULL;
+	if (vips_arrayjoin(pages, &out, n_pages, "across", 1, NULL))
+		return NULL;
+
+	if (n_pages > 1) {
+		VipsImage *t;
+
+		if (vips_copy(out, &t, NULL)) {
+			g_object_unref(out);
+			return NULL;
+		}
+		g_object_unref(out);
+		out = t;
+
+		vips_image_set_int(out, VIPS_META_PAGE_HEIGHT, height);
+	}
+
+	return out;
+}
+
 static int
 vips_thumbnail_build(VipsObject *object)
 {
 	VipsThumbnail *thumbnail = VIPS_THUMBNAIL(object);
-	VipsImage **t = (VipsImage **) vips_object_local_array(object, 15);
+	VipsImage **t = (VipsImage **) vips_object_local_array(object, 25);
 
 	VipsImage *in;
-	int preshrunk_page_height;
 	double hshrink;
 	double vshrink;
-
-	/* TRUE if we've done the import of an ICC transform and still need to
-	 * export.
-	 */
-	gboolean have_imported;
-
-	/* TRUE if the image needs to transformed with a pair of ICC profiles.
-	 */
-	gboolean needs_icc_transform;
-
-	/* The format we need to revert to after unpremultiply.
-	 */
-	VipsBandFormat unpremultiplied_format;
+	VipsImage *gainmap;
 
 #ifdef DEBUG
 	printf("vips_thumbnail_build: ");
@@ -687,17 +806,15 @@ vips_thumbnail_build(VipsObject *object)
 
 	/* Open and do any pre-shrinking.
 	 */
-	if (!(t[0] = vips_thumbnail_open(thumbnail)))
+	if (!(t[0] = vips_thumbnail_get_level(thumbnail)))
 		return -1;
 	in = t[0];
 
 	/* After pre-shrink, but before the main shrink stage.
 	 */
-	preshrunk_page_height = vips_image_get_page_height(in);
+	int preshrunk_page_height = vips_image_get_page_height(in);
 
-	needs_icc_transform = thumbnail->output_profile &&
-		(thumbnail->input_profile ||
-			vips_image_get_typeof(in, VIPS_META_ICC_NAME));
+	int source_depth = in->BandFmt == VIPS_FORMAT_USHORT ? 16 : 8;
 
 	/* RAD needs special unpacking.
 	 */
@@ -711,19 +828,41 @@ vips_thumbnail_build(VipsObject *object)
 		in = t[1];
 	}
 
+	/* We can transform with CICP.
+	 */
+	gboolean can_cicp = vips__image_is_cicp(in);
+
+	/* We have an input profile.
+	 */
+	gboolean can_icc_import = vips_image_get_typeof(in, VIPS_META_ICC_NAME) ||
+		thumbnail->input_profile;
+
+	/* TRUE if we imported to scRGB from CICP and need to reexport to device
+	 * space before write.
+	 */
+	gboolean have_cicped = FALSE;
+
+	/* TRUE if we've done the import of an ICC transform and still need to
+	 * export.
+	 */
+	gboolean have_imported = FALSE;
+
 	/* In linear mode, we need to transform to a linear space before
 	 * vips_resize().
 	 */
-	have_imported = FALSE;
 	if (thumbnail->linear) {
-		/* If we are doing colour management (there's an input
-		 * profile), then we can use XYZ PCS as the resize space.
+		/* We can linearise in three ways: cicp, uhdr, icc, and manually.
+		 * We don't linearise uhdr, it's too slow and annoying.
 		 */
-		if (in->Coding == VIPS_CODING_NONE &&
-			(in->BandFmt == VIPS_FORMAT_UCHAR ||
-				in->BandFmt == VIPS_FORMAT_USHORT) &&
-			(vips_image_get_typeof(in, VIPS_META_ICC_NAME) ||
-				thumbnail->input_profile)) {
+		if (can_cicp) {
+			g_info("linearising CICP to scRGB");
+			if (vips_CICP2scRGB(in, &t[2], NULL))
+				return -1;
+			in = t[2];
+
+			have_cicped = TRUE;
+		}
+		else if (can_icc_import) {
 			g_info("importing to XYZ PCS");
 			if (thumbnail->input_profile)
 				g_info("fallback input profile %s", thumbnail->input_profile);
@@ -756,9 +895,14 @@ vips_thumbnail_build(VipsObject *object)
 			in = t[2];
 		}
 	}
-	else if (!needs_icc_transform) {
-		/* In non-linear mode, use sRGB or B_W as the processing space
-		 * but only when not transforming with a pair of ICC profiles.
+	else if (!thumbnail->output_profile &&
+		!can_cicp) {
+		/* Non linear mode ... interpretations like eg. LAB need to go
+		 * to sRGB or B_W for shrinking.
+		 *
+		 * We mustn't convert images which are due colour management later on
+		 * by either exporting to a specified output profile, or which have
+		 * CICP metadata (they will be transformed by the saver).
 		 */
 		VipsInterpretation interpretation;
 
@@ -790,11 +934,11 @@ vips_thumbnail_build(VipsObject *object)
 		vshrink = (double) in->Ysize / target_image_height;
 	}
 
-	/* Both vips_premultiply() and vips_unpremultiply() produces a float
-	 * image, so we must cast back to the original format. Use NOTSET
-	 * to mean no pre/unmultiply.
+	/* The format we need to revert to after unpremultiply.
+	 *
+	 * Use NOTSET to mean no pre/unmultiply.
 	 */
-	unpremultiplied_format = VIPS_FORMAT_NOTSET;
+	VipsBandFormat unpremultiplied_format = VIPS_FORMAT_NOTSET;
 
 	/* If there's an alpha, we have to premultiply before shrinking. See
 	 * https://github.com/libvips/libvips/issues/291
@@ -805,22 +949,54 @@ vips_thumbnail_build(VipsObject *object)
 		g_info("premultiplying alpha");
 		unpremultiplied_format = in->BandFmt;
 
-		if (vips_premultiply(in, &t[3], NULL) ||
-			vips_cast(t[3], &t[4], unpremultiplied_format, NULL))
+		if (vips_premultiply(in, &t[3],
+				/* Fast path: stay in uchar.
+				 */
+				"uchar", in->BandFmt == VIPS_FORMAT_UCHAR,
+				NULL))
 			return -1;
-		in = t[4];
+		in = t[3];
 	}
 
-	if (vips_resize(in, &t[5], 1.0 / hshrink, "vscale", 1.0 / vshrink, NULL))
+	if (vips_resize(in, &t[4], 1.0 / hshrink, "vscale", 1.0 / vshrink, NULL))
 		return -1;
-	in = t[5];
+	in = t[4];
+
+	/* Also resize the gainmap, if any.
+	 */
+	if ((gainmap = vips_image_get_gainmap(in))) {
+		if (vips_resize(gainmap, &t[5], 1.0 / hshrink,
+			"vscale", 1.0 / vshrink,
+			"kernel", VIPS_KERNEL_LINEAR,
+			NULL))
+			return -1;
+		g_object_unref(gainmap);
+
+		/* Make sure we don't have a shared image.
+		 */
+		if (vips_copy(in, &t[6], NULL))
+			return -1;
+		in = t[6];
+
+		vips_image_set_image(in, "gainmap", t[5]);
+	}
 
 	if (unpremultiplied_format != VIPS_FORMAT_NOTSET) {
 		g_info("unpremultiplying alpha");
-		if (vips_unpremultiply(in, &t[6], NULL) ||
-			vips_cast(t[6], &t[7], unpremultiplied_format, NULL))
-			return -1;
-		in = t[7];
+
+		if (unpremultiplied_format == VIPS_FORMAT_UCHAR) {
+			/* Fast path: unpremultiply to UCHAR directly.
+			 */
+			if (vips_unpremultiply(in, &t[7], "uchar", TRUE, NULL))
+				return -1;
+			in = t[7];
+		}
+		else {
+			if (vips_unpremultiply(in, &t[8], NULL) ||
+				vips_cast(t[8], &t[9], unpremultiplied_format, NULL))
+				return -1;
+			in = t[9];
+		}
 	}
 
 	/* Only set page-height if we have more than one page, or this could
@@ -829,76 +1005,120 @@ vips_thumbnail_build(VipsObject *object)
 	if (thumbnail->n_loaded_pages > 1) {
 		int output_page_height = rint(preshrunk_page_height / vshrink);
 
-		if (vips_copy(in, &t[8], NULL))
+		/* Make sure we don't have a shared image.
+		 */
+		if (vips_copy(in, &t[10], NULL))
 			return -1;
-		in = t[8];
+		in = t[10];
 
 		vips_image_set_int(in, VIPS_META_PAGE_HEIGHT, output_page_height);
 	}
 
-	/* Colour management.
-	 *
-	 * We always export as depth 8, to match the no profile case which
-	 * uses vips_colourspace(sRGB|B_W).
-	 */
-	if (have_imported) {
-		/* We are in PCS. Export with the output profile, if any (this
-		 * will export with the embedded input profile if there's no
-		 * output profile).
+	if (thumbnail->output_profile) {
+		/* Colour management to an output ICC profile. Cases:
+		 *
+		 * - use icc_export if:
+		 *		- we have previously imported with icc_import OR
+		 *		- we have a CICP image in scRGB OR
+		 *		- we have a CICP image
+		 * - otherwise, we must be in device space, use icc_transform
 		 */
-		g_info("exporting to device space with a profile");
-		if (vips_icc_export(in, &t[9],
-				"output_profile", thumbnail->output_profile,
-				"intent", thumbnail->intent,
-				"depth", 8,
-				NULL))
-			return -1;
-		in = t[9];
-	}
-	else if (needs_icc_transform) {
-		/* We can transform to the output with a pair of ICC profiles.
-		 */
-		g_info("transforming with supplied profiles");
-		if (vips_icc_transform(in, &t[9], thumbnail->output_profile,
-				"input_profile", thumbnail->input_profile,
-				"intent", thumbnail->intent,
-				"embedded", TRUE,
-				"depth", 8,
-				NULL))
-			return -1;
+		if (have_imported ||
+			have_cicped ||
+			can_cicp) {
+			/* If we're in CICP device space, transform to ICC PCS.
+			 */
+			if (!have_cicped &&
+				can_cicp) {
+				g_info("transforming CICP to ICC PCS");
+				if (vips_CICP2scRGB(in, &t[11], NULL) ||
+					vips_scRGB2XYZ(t[11], &t[12], NULL))
+					return -1;
+				in = t[12];
+			}
 
-		in = t[9];
-	}
-	else if (thumbnail->output_profile) {
-		/* We are in one of the resize space (sRGB, scRGB, B_W, GREY16, etc.)
-		 * and need to go to PCS, then export.
+			/* Should be in ICC PCS now.
+			 */
+			g_assert(in->Type == VIPS_INTERPRETATION_XYZ);
+
+			/* We are in ICC PCS. Export with the output profile, if any (this
+			 * will export with the embedded input profile if there's no
+			 * output profile).
+			 *
+			 * We always export as depth 8, to match the no profile case which
+			 * uses vips_colourspace(sRGB|B_W).
+			 */
+			g_info("exporting to device space with a profile");
+			if (vips_icc_export(in, &t[13],
+					"output_profile", thumbnail->output_profile,
+					"intent", thumbnail->intent,
+					"depth", 8,
+					NULL))
+				return -1;
+			in = t[13];
+		}
+		else {
+			/* We are in processing space, so b-w, srgb, scrgb. We can
+			 * transform. thumbnail->input_profile can be null.
+			 */
+			g_info("transforming with supplied profiles");
+			if (vips_icc_transform(in, &t[11], thumbnail->output_profile,
+					"input_profile", thumbnail->input_profile,
+					"intent", thumbnail->intent,
+					"embedded", TRUE,
+					"depth", 8,
+					NULL))
+				return -1;
+			in = t[11];
+		}
+
+		/* Any CICP/CLLI metadata is stale after ICC export.
 		 */
-		g_info("exporting with %s", thumbnail->output_profile);
-		if (vips_colourspace(in, &t[9], VIPS_INTERPRETATION_XYZ, NULL) ||
-			vips_icc_export(t[9], &t[10],
-				"output_profile", thumbnail->output_profile,
-				"intent", thumbnail->intent,
-				"depth", 8,
+		if (vips_copy(in, &t[14], NULL))
+			return -1;
+		in = t[14];
+
+		vips__image_remove_cicp(in);
+		vips__image_remove_clli(in);
+	}
+	else {
+		/* No colour management.
+		 *
+		 * Just undo any linearisation we applied.
+		 */
+		if (have_cicped) {
+			g_info("re-encoding to CICP");
+			if (vips_scRGB2CICP(in, &t[11],
+				"depth", source_depth,
 				NULL))
-			return -1;
-		in = t[10];
-	}
-	else if (thumbnail->linear) {
-		/* We are in one of the scRGB or GREY16 spaces and there's
-		 * no output profile. Output to sRGB or B_W.
-		 */
-		VipsInterpretation interpretation;
+				return -1;
+			in = t[11];
+		}
+		else if (have_imported) {
+			g_info("unlinearising with a profile");
+			if (vips_icc_export(in, &t[11],
+					"intent", thumbnail->intent,
+					"depth", 8,
+					NULL))
+				return -1;
+			in = t[11];
+		}
+		else if (thumbnail->linear) {
+			/* We did a generic conversion to linear space. Just reverse that.
+			 */
+			VipsInterpretation interpretation;
 
-		if (in->Bands < 3)
-			interpretation = VIPS_INTERPRETATION_B_W;
-		else
-			interpretation = VIPS_INTERPRETATION_sRGB;
+			if (in->Bands < 3)
+				interpretation = VIPS_INTERPRETATION_B_W;
+			else
+				interpretation = VIPS_INTERPRETATION_sRGB;
 
-		g_info("converting to output space %s",
-			vips_enum_nick(VIPS_TYPE_INTERPRETATION, interpretation));
-		if (vips_colourspace(in, &t[9], interpretation, NULL))
-			return -1;
-		in = t[9];
+			g_info("converting to output space %s",
+				vips_enum_nick(VIPS_TYPE_INTERPRETATION, interpretation));
+			if (vips_colourspace(in, &t[11], interpretation, NULL))
+				return -1;
+			in = t[11];
+		}
 	}
 
 	if (thumbnail->auto_rotate &&
@@ -906,33 +1126,113 @@ vips_thumbnail_build(VipsObject *object)
 		g_info("rotating by EXIF orientation %d", thumbnail->orientation);
 		/* Need to copy to memory, we have to stay seq.
 		 */
-		if (!(t[11] = vips_image_copy_memory(in)) ||
-			vips_autorot(t[11], &t[12], NULL))
+		if (!(t[15] = vips_image_copy_memory(in)) ||
+			vips_autorot(t[15], &t[16], NULL))
 			return -1;
-		in = t[12];
+		in = t[16];
+
+		/* Also rotate the gainmap, if any.
+		 */
+		if ((gainmap = vips_image_get_gainmap(in))) {
+			vips_image_set_int(gainmap,
+				VIPS_META_ORIENTATION, thumbnail->orientation);
+			if (vips_autorot(gainmap, &t[17], NULL))
+				return -1;
+			g_object_unref(gainmap);
+
+			vips_image_set_image(in, "gainmap", t[17]);
+		}
 	}
 
 	/* Crop after rotate so we don't need to rotate the crop box.
 	 */
 	if (thumbnail->crop != VIPS_INTERESTING_NONE) {
-		/* The image can be smaller than the target. Adjust the
-		 * arguments to vips_smartcrop().
+		int page_height = vips_image_get_page_height(in);
+		int n_pages = thumbnail->n_loaded_pages;
+
+		/* crop_height is relative to a single frame.
 		 */
 		int crop_width = VIPS_MIN(thumbnail->width, in->Xsize);
-		int crop_height = VIPS_MIN(thumbnail->height, in->Ysize);
+		int crop_height = VIPS_MIN(thumbnail->height,
+			n_pages > 1 ? page_height : in->Ysize);
+		int original_width = in->Xsize;
 
 		g_info("cropping to %dx%d", crop_width, crop_height);
+
+		gboolean rotated = thumbnail->swap && thumbnail->auto_rotate;
+		int rotated_input_width = rotated ?
+			thumbnail->input_height : thumbnail->input_width;
+		int rotated_input_height = rotated ?
+			thumbnail->input_width : thumbnail->input_height;
+		double overall_hshrink = (double) rotated_input_width / in->Xsize;
+		double overall_vshrink = (double) rotated_input_height / in->Ysize;
+
+		int bbox_x, bbox_y;
 
 		/* Need to copy to memory, we have to stay seq.
 		 *
 		 * FIXME ... could skip the copy if we've rotated.
 		 */
-		if (!(t[13] = vips_image_copy_memory(in)) ||
-			vips_smartcrop(t[13], &t[14], crop_width, crop_height,
+		if (!(t[18] = vips_image_copy_memory(in)))
+			return -1;
+
+		/* Smartcrop the first page to find a shared crop window, then
+		 * apply that same window to every page (and to the gainmap, if
+		 * any) so the bbox does not drift frame-to-frame.
+		 */
+		if (vips_crop(t[18], &t[19],
+				0, 0, in->Xsize, page_height, NULL))
+			return -1;
+
+		if (vips_smartcrop(t[19], &t[20],
+				crop_width, crop_height,
 				"interesting", thumbnail->crop,
+				"interesting_x", VIPS_ROUND_UINT(
+					(double) thumbnail->interesting_x / overall_vshrink),
+				"interesting_y", VIPS_ROUND_UINT(
+					(double) thumbnail->interesting_y / overall_hshrink),
 				NULL))
 			return -1;
-		in = t[14];
+
+		bbox_x = -vips_image_get_xoffset(t[20]);
+		bbox_y = -vips_image_get_yoffset(t[20]);
+
+		if (!(t[21] = vips_thumbnail_crop_pages(object, t[18],
+				  bbox_x, bbox_y, crop_width, crop_height,
+				  page_height, n_pages)))
+			return -1;
+		in = t[21];
+
+		/* Also crop the gainmap, if any.
+		 */
+		if ((gainmap = vips_image_get_gainmap(t[18]))) {
+			int gm_page_height = vips_image_get_page_height(gainmap);
+			int gm_n_pages = gainmap->Ysize / gm_page_height;
+			double xscale = (double) gainmap->Xsize / original_width;
+			double yscale = (double) gm_page_height / page_height;
+
+			if (gm_n_pages != n_pages) {
+				g_object_unref(gainmap);
+				vips_error("thumbnail", "%s",
+					"gainmap page count does not match image page count");
+				return -1;
+			}
+
+			if (!(t[22] = vips_thumbnail_crop_pages(object, gainmap,
+					  bbox_x * xscale, bbox_y * yscale,
+					  crop_width * xscale, crop_height * yscale,
+					  gm_page_height, gm_n_pages))) {
+				g_object_unref(gainmap);
+				return -1;
+			}
+			g_object_unref(gainmap);
+
+			if (vips_copy(in, &t[23], NULL))
+				return -1;
+			in = t[23];
+
+			vips_image_set_image(in, "gainmap", t[22]);
+		}
 	}
 
 	g_object_set(thumbnail, "out", vips_image_new(), NULL);
@@ -1005,35 +1305,49 @@ vips_thumbnail_class_init(VipsThumbnailClass *class)
 		G_STRUCT_OFFSET(VipsThumbnail, crop),
 		VIPS_TYPE_INTERESTING, VIPS_INTERESTING_NONE);
 
-	VIPS_ARG_BOOL(class, "linear", 117,
+	VIPS_ARG_INT(class, "interesting_x", 117,
+		_("Interesting x"),
+		_("Horizontal position of the specific point of interest for cropping"),
+		VIPS_ARGUMENT_OPTIONAL_INPUT,
+		G_STRUCT_OFFSET(VipsThumbnail, interesting_x),
+		0, VIPS_MAX_COORD, 0);
+
+	VIPS_ARG_INT(class, "interesting_y", 118,
+		_("Interesting y"),
+		_("Vertical position of the specific point of interest for cropping"),
+		VIPS_ARGUMENT_OPTIONAL_INPUT,
+		G_STRUCT_OFFSET(VipsThumbnail, interesting_y),
+		0, VIPS_MAX_COORD, 0);
+
+	VIPS_ARG_BOOL(class, "linear", 119,
 		_("Linear"),
 		_("Reduce in linear light"),
 		VIPS_ARGUMENT_OPTIONAL_INPUT,
 		G_STRUCT_OFFSET(VipsThumbnail, linear),
 		FALSE);
 
-	VIPS_ARG_STRING(class, "input_profile", 118,
+	VIPS_ARG_STRING(class, "input_profile", 120,
 		_("Input profile"),
 		_("Fallback input profile"),
 		VIPS_ARGUMENT_OPTIONAL_INPUT,
 		G_STRUCT_OFFSET(VipsThumbnail, input_profile),
 		NULL);
 
-	VIPS_ARG_STRING(class, "output_profile", 119,
+	VIPS_ARG_STRING(class, "output_profile", 121,
 		_("Output profile"),
 		_("Fallback output profile"),
 		VIPS_ARGUMENT_OPTIONAL_INPUT,
 		G_STRUCT_OFFSET(VipsThumbnail, output_profile),
 		NULL);
 
-	VIPS_ARG_ENUM(class, "intent", 120,
+	VIPS_ARG_ENUM(class, "intent", 122,
 		_("Intent"),
 		_("Rendering intent"),
 		VIPS_ARGUMENT_OPTIONAL_INPUT,
 		G_STRUCT_OFFSET(VipsThumbnail, intent),
 		VIPS_TYPE_INTENT, VIPS_INTENT_RELATIVE);
 
-	VIPS_ARG_ENUM(class, "fail_on", 121,
+	VIPS_ARG_ENUM(class, "fail_on", 123,
 		_("Fail on"),
 		_("Error level to fail on"),
 		VIPS_ARGUMENT_OPTIONAL_INPUT,
@@ -1122,7 +1436,8 @@ vips_thumbnail_file_open(VipsThumbnail *thumbnail, double factor)
 {
 	VipsThumbnailFile *file = (VipsThumbnailFile *) thumbnail;
 
-	if (vips_isprefix("VipsForeignLoadJpeg", thumbnail->loader)) {
+	if (vips_isprefix("VipsForeignLoadJpeg", thumbnail->loader) ||
+		vips_isprefix("VipsForeignLoadUhdr", thumbnail->loader)) {
 		return vips_image_new_from_file(file->filename,
 			"access", VIPS_ACCESS_SEQUENTIAL,
 			"fail_on", thumbnail->fail_on,
@@ -1157,6 +1472,7 @@ vips_thumbnail_file_open(VipsThumbnail *thumbnail, double factor)
 		else
 			return vips_image_new_from_file(file->filename,
 				"access", VIPS_ACCESS_SEQUENTIAL,
+				"fail_on", thumbnail->fail_on,
 				NULL);
 	}
 	else if (vips_isprefix("VipsForeignLoadTiff", thumbnail->loader)) {
@@ -1188,12 +1504,29 @@ vips_thumbnail_file_open(VipsThumbnail *thumbnail, double factor)
 			"thumbnail", (int) factor,
 			NULL);
 	}
-	else {
+	else if (vips_isprefix("VipsForeignLoadDcRaw", thumbnail->loader)) {
+		VipsImage *image;
+
+		if (!(image = vips_image_new_from_file(file->filename,
+			"access", VIPS_ACCESS_SEQUENTIAL,
+			"fail_on", thumbnail->fail_on,
+			NULL)))
+			return NULL;
+
+		VipsImage *blob;
+		if (!(blob = vips_thumbnail_get_blob(thumbnail, image, factor))) {
+			VIPS_UNREF(image);
+			return NULL;
+		}
+		VIPS_UNREF(image);
+
+		return blob;
+	}
+	else
 		return vips_image_new_from_file(file->filename,
 			"access", VIPS_ACCESS_SEQUENTIAL,
 			"fail_on", thumbnail->fail_on,
 			NULL);
-	}
 }
 
 static void
@@ -1253,7 +1586,9 @@ vips_thumbnail_file_init(VipsThumbnailFile *file)
  *
  * If you set @crop, then the output image will fill the whole of the @width x
  * @height rectangle, with any excess cropped away. See [method@Image.smartcrop] for
- * details on the cropping strategy.
+ * details on the cropping strategy. To use a specific point of interest for
+ * cropping use [enum@Vips.Interesting.SPECIFIC] and set @interesting_x and
+ * @interesting_y.
  *
  * Normally the operation will upsize or downsize as required to fit the image
  * inside or outside the target size. If @size is set to [enum@Vips.Size.UP],
@@ -1276,7 +1611,11 @@ vips_thumbnail_file_init(VipsThumbnailFile *file)
  * will be transformed to the target colourspace before writing to the
  * output. You can also give an @input_profile which will be used if the
  * input image has no ICC profile, or if the profile embedded in the
- * input image is broken.
+ * input image is broken, or if the input has a valid CICP record.
+ *
+ * A CICP record describes the encoding, so it is what @linear linearises
+ * through. Such images are returned in the encoding and bit depth they arrived
+ * in, unless @output_profile asks for something else.
  *
  * Use @intent to set the rendering intent for any ICC transform. The default
  * is [enum@Vips.Intent.RELATIVE].
@@ -1289,6 +1628,10 @@ vips_thumbnail_file_init(VipsThumbnailFile *file)
  *     * @size: [enum@Size], upsize, downsize, both or force
  *     * @no_rotate: `gboolean`, don't rotate upright using orientation tag
  *     * @crop: [enum@Interesting], shrink and crop to fill target
+ *     * @interesting_x: `gint`, horizontal position of the specific point of
+ *       interest when cropping with [enum@Vips.Interesting.SPECIFIC])
+ *     * @interesting_y: `gint`, vertical position of the specific point of
+ *       interest when cropping with [enum@Vips.Interesting.SPECIFIC])
  *     * @linear: `gboolean`, perform shrink in linear light
  *     * @input_profile: `gchararray`, fallback input ICC profile
  *     * @output_profile: `gchararray`, output ICC profile
@@ -1316,7 +1659,8 @@ vips_thumbnail(const char *filename, VipsImage **out, int width, ...)
 typedef struct _VipsThumbnailBuffer {
 	VipsThumbnail parent_object;
 
-	VipsArea *buf;
+	VipsBlob *blob;			// buffer as a blob
+	VipsSource *source;		// ... and blob as a source
 	char *option_string;
 } VipsThumbnailBuffer;
 
@@ -1325,21 +1669,44 @@ typedef VipsThumbnailClass VipsThumbnailBufferClass;
 G_DEFINE_TYPE(VipsThumbnailBuffer, vips_thumbnail_buffer,
 	vips_thumbnail_get_type());
 
+static void
+vips_thumbnail_buffer_dispose(GObject *gobject)
+{
+	VipsThumbnailBuffer *buffer = (VipsThumbnailBuffer *) gobject;
+
+	VIPS_UNREF(buffer->source);
+
+	G_OBJECT_CLASS(vips_thumbnail_buffer_parent_class)->dispose(gobject);
+}
+
+static int
+vips_thumbnail_buffer_build(VipsObject *object)
+{
+	VipsThumbnailBuffer *buffer = (VipsThumbnailBuffer *) object;
+
+	if (buffer->blob &&
+		!(buffer->source = vips_source_new_from_blob(buffer->blob)))
+		return -1;
+
+	return VIPS_OBJECT_CLASS(vips_thumbnail_buffer_parent_class)->
+		build(object);
+}
+
 /* Get the info from a buffer.
  */
 static int
 vips_thumbnail_buffer_get_info(VipsThumbnail *thumbnail)
 {
 	VipsThumbnailBuffer *buffer = (VipsThumbnailBuffer *) thumbnail;
+	size_t length;
+	const void *data = vips_blob_get(buffer->blob, &length);
 
 	VipsImage *image;
 
-	g_info("thumbnailing %zd bytes of data", buffer->buf->length);
+	g_info("thumbnailing %zd bytes of data", length);
 
-	if (!(thumbnail->loader = vips_foreign_find_load_buffer(
-			  buffer->buf->data, buffer->buf->length)) ||
-		!(image = vips_image_new_from_buffer(
-			  buffer->buf->data, buffer->buf->length,
+	if (!(thumbnail->loader = vips_foreign_find_load_buffer(data, length)) ||
+		!(image = vips_image_new_from_source(buffer->source,
 			  buffer->option_string, NULL)))
 		return -1;
 
@@ -1357,30 +1724,20 @@ vips_thumbnail_buffer_open(VipsThumbnail *thumbnail, double factor)
 {
 	VipsThumbnailBuffer *buffer = (VipsThumbnailBuffer *) thumbnail;
 
-	if (vips_isprefix("VipsForeignLoadJpeg", thumbnail->loader)) {
-		return vips_image_new_from_buffer(
-			buffer->buf->data, buffer->buf->length,
-			buffer->option_string,
+	if (vips_isprefix("VipsForeignLoadJpeg", thumbnail->loader) ||
+		vips_isprefix("VipsForeignLoadUhdr", thumbnail->loader)) {
+		return vips_image_new_from_source(buffer->source, buffer->option_string,
 			"access", VIPS_ACCESS_SEQUENTIAL,
+			"fail_on", thumbnail->fail_on,
 			"shrink", (int) factor,
-			NULL);
-	}
-	else if (vips_isprefix("VipsForeignLoadOpenslide",
-				 thumbnail->loader)) {
-		return vips_image_new_from_buffer(
-			buffer->buf->data, buffer->buf->length,
-			buffer->option_string,
-			"access", VIPS_ACCESS_SEQUENTIAL,
-			"level", (int) factor,
 			NULL);
 	}
 	else if (vips_isprefix("VipsForeignLoadPdf", thumbnail->loader) ||
 		vips_isprefix("VipsForeignLoadSvg", thumbnail->loader) ||
 		vips_isprefix("VipsForeignLoadWebp", thumbnail->loader)) {
-		return vips_image_new_from_buffer(
-			buffer->buf->data, buffer->buf->length,
-			buffer->option_string,
+		return vips_image_new_from_source(buffer->source, buffer->option_string,
 			"access", VIPS_ACCESS_SEQUENTIAL,
+			"fail_on", thumbnail->fail_on,
 			"scale", 1.0 / factor,
 			NULL);
 	}
@@ -1388,17 +1745,17 @@ vips_thumbnail_buffer_open(VipsThumbnail *thumbnail, double factor)
 		/* Optional page-based pyramids.
 		 */
 		if (thumbnail->page_pyramid)
-			return vips_image_new_from_buffer(
-				buffer->buf->data, buffer->buf->length,
+			return vips_image_new_from_source(buffer->source,
 				buffer->option_string,
 				"access", VIPS_ACCESS_SEQUENTIAL,
+				"fail_on", thumbnail->fail_on,
 				"page", (int) factor,
 				NULL);
 		else
-			return vips_image_new_from_buffer(
-				buffer->buf->data, buffer->buf->length,
+			return vips_image_new_from_source(buffer->source,
 				buffer->option_string,
 				"access", VIPS_ACCESS_SEQUENTIAL,
+				"fail_on", thumbnail->fail_on,
 				NULL);
 	}
 	else if (vips_isprefix("VipsForeignLoadTiff", thumbnail->loader)) {
@@ -1406,41 +1763,38 @@ vips_thumbnail_buffer_open(VipsThumbnail *thumbnail, double factor)
 		 * pyramids, and simple multi-page TIFFs (no pyramid).
 		 */
 		if (thumbnail->subifd_pyramid)
-			return vips_image_new_from_buffer(
-				buffer->buf->data, buffer->buf->length,
+			return vips_image_new_from_source(buffer->source,
 				buffer->option_string,
 				"access", VIPS_ACCESS_SEQUENTIAL,
+				"fail_on", thumbnail->fail_on,
 				"subifd", (int) factor,
 				NULL);
 		else if (thumbnail->page_pyramid)
-			return vips_image_new_from_buffer(
-				buffer->buf->data, buffer->buf->length,
+			return vips_image_new_from_source(buffer->source,
 				buffer->option_string,
 				"access", VIPS_ACCESS_SEQUENTIAL,
+				"fail_on", thumbnail->fail_on,
 				"page", (int) factor,
 				NULL);
 		else
-			return vips_image_new_from_buffer(
-				buffer->buf->data, buffer->buf->length,
+			return vips_image_new_from_source(buffer->source,
 				buffer->option_string,
 				"access", VIPS_ACCESS_SEQUENTIAL,
+				"fail_on", thumbnail->fail_on,
 				NULL);
 	}
 	else if (vips_isprefix("VipsForeignLoadHeif", thumbnail->loader)) {
-		return vips_image_new_from_buffer(
-			buffer->buf->data, buffer->buf->length,
-			buffer->option_string,
+		return vips_image_new_from_source(buffer->source, buffer->option_string,
 			"access", VIPS_ACCESS_SEQUENTIAL,
+			"fail_on", thumbnail->fail_on,
 			"thumbnail", (int) factor,
 			NULL);
 	}
-	else {
-		return vips_image_new_from_buffer(
-			buffer->buf->data, buffer->buf->length,
-			buffer->option_string,
+	else
+		return vips_image_new_from_source(buffer->source, buffer->option_string,
 			"access", VIPS_ACCESS_SEQUENTIAL,
+			"fail_on", thumbnail->fail_on,
 			NULL);
-	}
 }
 
 static void
@@ -1450,11 +1804,13 @@ vips_thumbnail_buffer_class_init(VipsThumbnailClass *class)
 	VipsObjectClass *vobject_class = VIPS_OBJECT_CLASS(class);
 	VipsThumbnailClass *thumbnail_class = VIPS_THUMBNAIL_CLASS(class);
 
+	gobject_class->dispose = vips_thumbnail_buffer_dispose;
 	gobject_class->set_property = vips_object_set_property;
 	gobject_class->get_property = vips_object_get_property;
 
 	vobject_class->nickname = "thumbnail_buffer";
 	vobject_class->description = _("generate thumbnail from buffer");
+	vobject_class->build = vips_thumbnail_buffer_build;
 
 	thumbnail_class->get_info = vips_thumbnail_buffer_get_info;
 	thumbnail_class->open = vips_thumbnail_buffer_open;
@@ -1463,7 +1819,7 @@ vips_thumbnail_buffer_class_init(VipsThumbnailClass *class)
 		_("Buffer"),
 		_("Buffer to load from"),
 		VIPS_ARGUMENT_REQUIRED_INPUT,
-		G_STRUCT_OFFSET(VipsThumbnailBuffer, buf),
+		G_STRUCT_OFFSET(VipsThumbnailBuffer, blob),
 		VIPS_TYPE_BLOB);
 
 	VIPS_ARG_STRING(class, "option_string", 20,
@@ -1497,6 +1853,10 @@ vips_thumbnail_buffer_init(VipsThumbnailBuffer *buffer)
  *     * @size: [enum@Size], upsize, downsize, both or force
  *     * @no_rotate: `gboolean`, don't rotate upright using orientation tag
  *     * @crop: [enum@Interesting], shrink and crop to fill target
+ *     * @interesting_x: `gint`, horizontal position of the specific point of
+ *       interest when cropping with [enum@Vips.Interesting.SPECIFIC])
+ *     * @interesting_y: `gint`, vertical position of the specific point of
+ *       interest when cropping with [enum@Vips.Interesting.SPECIFIC])
  *     * @linear: `gboolean`, perform shrink in linear light
  *     * @input_profile: `gchararray`, fallback input ICC profile
  *     * @output_profile: `gchararray`, output ICC profile
@@ -1552,7 +1912,7 @@ vips_thumbnail_source_get_info(VipsThumbnail *thumbnail)
 
 	g_info("thumbnailing source");
 
-	if (!(thumbnail->loader = vips_foreign_find_load_source( source->source)) ||
+	if (!(thumbnail->loader = vips_foreign_find_load_source(source->source)) ||
 		!(image = vips_image_new_from_source(source->source,
 			  source->option_string, NULL)))
 		return -1;
@@ -1571,30 +1931,27 @@ vips_thumbnail_source_open(VipsThumbnail *thumbnail, double factor)
 {
 	VipsThumbnailSource *source = (VipsThumbnailSource *) thumbnail;
 
-	if (vips_isprefix("VipsForeignLoadJpeg", thumbnail->loader)) {
-		return vips_image_new_from_source(
-			source->source,
-			source->option_string,
+	if (vips_isprefix("VipsForeignLoadJpeg", thumbnail->loader) ||
+		vips_isprefix("VipsForeignLoadUhdr", thumbnail->loader)) {
+		return vips_image_new_from_source(source->source, source->option_string,
 			"access", VIPS_ACCESS_SEQUENTIAL,
+			"fail_on", thumbnail->fail_on,
 			"shrink", (int) factor,
 			NULL);
 	}
-	else if (vips_isprefix("VipsForeignLoadOpenslide",
-				 thumbnail->loader)) {
-		return vips_image_new_from_source(
-			source->source,
-			source->option_string,
+	else if (vips_isprefix("VipsForeignLoadOpenslide", thumbnail->loader)) {
+		return vips_image_new_from_source(source->source, source->option_string,
 			"access", VIPS_ACCESS_SEQUENTIAL,
+			"fail_on", thumbnail->fail_on,
 			"level", (int) factor,
 			NULL);
 	}
 	else if (vips_isprefix("VipsForeignLoadPdf", thumbnail->loader) ||
 		vips_isprefix("VipsForeignLoadSvg", thumbnail->loader) ||
 		vips_isprefix("VipsForeignLoadWebp", thumbnail->loader)) {
-		return vips_image_new_from_source(
-			source->source,
-			source->option_string,
+		return vips_image_new_from_source(source->source, source->option_string,
 			"access", VIPS_ACCESS_SEQUENTIAL,
+			"fail_on", thumbnail->fail_on,
 			"scale", 1.0 / factor,
 			NULL);
 	}
@@ -1602,17 +1959,17 @@ vips_thumbnail_source_open(VipsThumbnail *thumbnail, double factor)
 		/* Optional page-based pyramids.
 		 */
 		if (thumbnail->page_pyramid)
-			return vips_image_new_from_source(
-				source->source,
+			return vips_image_new_from_source(source->source,
 				source->option_string,
 				"access", VIPS_ACCESS_SEQUENTIAL,
+				"fail_on", thumbnail->fail_on,
 				"page", (int) factor,
 				NULL);
 		else
-			return vips_image_new_from_source(
-				source->source,
+			return vips_image_new_from_source(source->source,
 				source->option_string,
 				"access", VIPS_ACCESS_SEQUENTIAL,
+				"fail_on", thumbnail->fail_on,
 				NULL);
 	}
 	else if (vips_isprefix("VipsForeignLoadTiff", thumbnail->loader)) {
@@ -1620,41 +1977,38 @@ vips_thumbnail_source_open(VipsThumbnail *thumbnail, double factor)
 		 * pyramids, and simple multi-page TIFFs (no pyramid).
 		 */
 		if (thumbnail->subifd_pyramid)
-			return vips_image_new_from_source(
-				source->source,
+			return vips_image_new_from_source(source->source,
 				source->option_string,
 				"access", VIPS_ACCESS_SEQUENTIAL,
+				"fail_on", thumbnail->fail_on,
 				"subifd", (int) factor,
 				NULL);
 		else if (thumbnail->page_pyramid)
-			return vips_image_new_from_source(
-				source->source,
+			return vips_image_new_from_source(source->source,
 				source->option_string,
 				"access", VIPS_ACCESS_SEQUENTIAL,
+				"fail_on", thumbnail->fail_on,
 				"page", (int) factor,
 				NULL);
 		else
-			return vips_image_new_from_source(
-				source->source,
+			return vips_image_new_from_source(source->source,
 				source->option_string,
 				"access", VIPS_ACCESS_SEQUENTIAL,
+				"fail_on", thumbnail->fail_on,
 				NULL);
 	}
 	else if (vips_isprefix("VipsForeignLoadHeif", thumbnail->loader)) {
-		return vips_image_new_from_source(
-			source->source,
-			source->option_string,
+		return vips_image_new_from_source(source->source, source->option_string,
 			"access", VIPS_ACCESS_SEQUENTIAL,
+			"fail_on", thumbnail->fail_on,
 			"thumbnail", (int) factor,
 			NULL);
 	}
-	else {
-		return vips_image_new_from_source(
-			source->source,
-			source->option_string,
+	else
+		return vips_image_new_from_source(source->source, source->option_string,
 			"access", VIPS_ACCESS_SEQUENTIAL,
+			"fail_on", thumbnail->fail_on,
 			NULL);
-	}
 }
 
 static void
@@ -1711,6 +2065,10 @@ vips_thumbnail_source_init(VipsThumbnailSource *source)
  *     * @size: [enum@Size], upsize, downsize, both or force
  *     * @no_rotate: `gboolean`, don't rotate upright using orientation tag
  *     * @crop: [enum@Interesting], shrink and crop to fill target
+ *     * @interesting_x: `gint`, horizontal position of the specific point of
+ *       interest when cropping with [enum@Vips.Interesting.SPECIFIC])
+ *     * @interesting_y: `gint`, vertical position of the specific point of
+ *       interest when cropping with [enum@Vips.Interesting.SPECIFIC])
  *     * @linear: `gboolean`, perform shrink in linear light
  *     * @input_profile: `gchararray`, fallback input ICC profile
  *     * @output_profile: `gchararray`, output ICC profile
@@ -1769,18 +2127,10 @@ static VipsImage *
 vips_thumbnail_image_open(VipsThumbnail *thumbnail, double factor)
 {
 	VipsThumbnailImage *image = (VipsThumbnailImage *) thumbnail;
-	VipsImage **t = (VipsImage **)
-		vips_object_local_array(VIPS_OBJECT(thumbnail), 1);
 
-	/* We want thumbnail to run in sequential mode on this image, or we
-	 * may get horrible cache thrashing.
-	 */
-	if (vips_sequential(image->in, &t[0], "tile-height", 16, NULL))
-		return NULL;
+	g_object_ref(image->in);
 
-	g_object_ref(t[0]);
-
-	return t[0];
+	return image->in;
 }
 
 static void
@@ -1788,6 +2138,7 @@ vips_thumbnail_image_class_init(VipsThumbnailClass *class)
 {
 	GObjectClass *gobject_class = G_OBJECT_CLASS(class);
 	VipsObjectClass *vobject_class = VIPS_OBJECT_CLASS(class);
+	VipsOperationClass *operation_class = VIPS_OPERATION_CLASS(class);
 	VipsThumbnailClass *thumbnail_class = VIPS_THUMBNAIL_CLASS(class);
 
 	gobject_class->set_property = vips_object_set_property;
@@ -1795,6 +2146,8 @@ vips_thumbnail_image_class_init(VipsThumbnailClass *class)
 
 	vobject_class->nickname = "thumbnail_image";
 	vobject_class->description = _("generate thumbnail from image");
+
+	operation_class->flags = VIPS_OPERATION_SEQUENTIAL;
 
 	thumbnail_class->get_info = vips_thumbnail_image_get_info;
 	thumbnail_class->open = vips_thumbnail_image_open;
@@ -1830,6 +2183,10 @@ vips_thumbnail_image_init(VipsThumbnailImage *image)
  *     * @size: [enum@Size], upsize, downsize, both or force
  *     * @no_rotate: `gboolean`, don't rotate upright using orientation tag
  *     * @crop: [enum@Interesting], shrink and crop to fill target
+ *     * @interesting_x: `gint`, horizontal position of the specific point of
+ *       interest when cropping with [enum@Vips.Interesting.SPECIFIC])
+ *     * @interesting_y: `gint`, vertical position of the specific point of
+ *       interest when cropping with [enum@Vips.Interesting.SPECIFIC])
  *     * @linear: `gboolean`, perform shrink in linear light
  *     * @input_profile: `gchararray`, fallback input ICC profile
  *     * @output_profile: `gchararray`, output ICC profile

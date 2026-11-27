@@ -136,8 +136,11 @@
 
 /* pre-float Magick used to call this MaxRGB.
  */
-#if !defined(QuantumRange)
+#ifndef QuantumRange
 #define QuantumRange MaxRGB
+#endif
+#ifndef QuantumScale
+#define QuantumScale ((double) 1.0 / (double) QuantumRange)
 #endif
 
 /* And this used to be UseHDRI.
@@ -440,8 +443,7 @@ vips_foreign_load_magick_parse(VipsForeignLoadMagick *magick,
 #endif /*UseHDRI*/
 
 	if (out->BandFmt == -1) {
-		vips_error(class->nickname,
-			_("unsupported bit depth %d"), depth);
+		vips_error(class->nickname, _("unsupported bit depth %d"), depth);
 		return -1;
 	}
 
@@ -496,8 +498,69 @@ vips_foreign_load_magick_parse(VipsForeignLoadMagick *magick,
 	// revise the interpretation if it seems crazy
 	out->Type = vips_image_guess_interpretation(out);
 
-	if (vips_image_pipelinev(out, VIPS_DEMAND_STYLE_SMALLTILE, NULL))
-		return -1;
+	magick->n_pages = GetImageListLength(image);
+#ifdef DEBUG
+	printf("image has %d pages\n", magick->n_pages);
+#endif /*DEBUG*/
+
+	/* Do we have a set of equal-sized frames? Append them.
+
+		FIXME ... there must be an attribute somewhere from dicom read
+		which says this is a volumetric image
+
+	 */
+	magick->n_frames = 0;
+
+	for (p = image; p; (p = GetNextImageInList(p))) {
+		int p_depth =
+			GetImageChannelDepth(p, AllChannels, &p->exception);
+
+		if (p->columns != (unsigned int) out->Xsize ||
+			p->rows != (unsigned int) out->Ysize ||
+			magick_get_bands(p) != out->Bands ||
+			p_depth != depth) {
+#ifdef DEBUG
+			printf("frame %d differs\n", read->n_frames);
+			printf("%zdx%zd, %d bands\n",
+				p->columns, p->rows, get_bands(p));
+			printf("first frame is %dx%d, %d bands\n",
+				im->Xsize, im->Ysize, im->Bands);
+#endif /*DEBUG*/
+
+			break;
+		}
+
+		magick->n_frames += 1;
+	}
+	if (p)
+		/* Nope ... just do the first image in the list.
+		 */
+		magick->n_frames = 1;
+
+#ifdef DEBUG
+	printf("will read %d frames\n", magick->n_frames);
+#endif /*DEBUG*/
+
+	if (magick->n != -1)
+		magick->n_frames = VIPS_MIN(magick->n_frames, magick->n);
+
+	/* So we can finally set the height.
+	 */
+	if (magick->n_frames > 1) {
+		vips_image_set_int(out, VIPS_META_PAGE_HEIGHT, out->Ysize);
+
+		guint64 total_y;
+		if (!g_uint64_checked_mul(&total_y,
+			(guint64)out->Ysize, magick->n_frames) ||
+			total_y > VIPS_MAX_COORD) {
+			vips_error(class->nickname, "%s", _("image dimensions overflow"));
+			return -1;
+		}
+
+		out->Ysize = total_y;
+	}
+
+	vips_image_set_int(out, VIPS_META_N_PAGES, magick->n_pages);
 
 #ifdef HAVE_RESETIMAGEPROPERTYITERATOR
 	{
@@ -556,63 +619,7 @@ vips_foreign_load_magick_parse(VipsForeignLoadMagick *magick,
 	/* Something like "BMP".
 	 */
 	if (strlen(magick->image->magick) > 0)
-		vips_image_set_string(out, "magick-format",
-			magick->image->magick);
-
-	magick->n_pages = GetImageListLength(image);
-#ifdef DEBUG
-	printf("image has %d pages\n", magick->n_pages);
-#endif /*DEBUG*/
-
-	/* Do we have a set of equal-sized frames? Append them.
-
-		FIXME ... there must be an attribute somewhere from dicom read
-		which says this is a volumetric image
-
-	 */
-	magick->n_frames = 0;
-
-	for (p = image; p; (p = GetNextImageInList(p))) {
-		int p_depth =
-			GetImageChannelDepth(p, AllChannels, &p->exception);
-
-		if (p->columns != (unsigned int) out->Xsize ||
-			p->rows != (unsigned int) out->Ysize ||
-			magick_get_bands(p) != out->Bands ||
-			p_depth != depth) {
-#ifdef DEBUG
-			printf("frame %d differs\n", read->n_frames);
-			printf("%zdx%zd, %d bands\n",
-				p->columns, p->rows, get_bands(p));
-			printf("first frame is %dx%d, %d bands\n",
-				im->Xsize, im->Ysize, im->Bands);
-#endif /*DEBUG*/
-
-			break;
-		}
-
-		magick->n_frames += 1;
-	}
-	if (p)
-		/* Nope ... just do the first image in the list.
-		 */
-		magick->n_frames = 1;
-
-#ifdef DEBUG
-	printf("will read %d frames\n", magick->n_frames);
-#endif /*DEBUG*/
-
-	if (magick->n != -1)
-		magick->n_frames = VIPS_MIN(magick->n_frames, magick->n);
-
-	/* So we can finally set the height.
-	 */
-	if (magick->n_frames > 1) {
-		vips_image_set_int(out, VIPS_META_PAGE_HEIGHT, out->Ysize);
-		out->Ysize *= magick->n_frames;
-	}
-
-	vips_image_set_int(out, VIPS_META_N_PAGES, magick->n_pages);
+		vips_image_set_string(out, "magick-format", magick->image->magick);
 
 	vips_image_set_int(out, VIPS_META_ORIENTATION,
 		VIPS_CLIP(1, image->orientation, 8));
@@ -622,58 +629,57 @@ vips_foreign_load_magick_parse(VipsForeignLoadMagick *magick,
 	return 0;
 }
 
-/* Divide by this to get 0 - MAX from a Quantum. Eg. consider QuantumRange ==
- * 65535, MAX == 255 (a Q16 ImageMagic representing an 8-bit image). Make sure
- * this can't be zero (if QuantumRange < MAX) .. can happen if we have a Q8
- * ImageMagick trying to represent a 16-bit image.
- */
-#define SCALE(MAX) \
-	(QuantumRange < (MAX) \
-			? 1 \
-			: ((QuantumRange + 1) / ((MAX) + 1)))
+#define SCALE_UCHAR(X) ((double) (X) * QuantumScale * UCHAR_MAX + 0.5)
+#define SCALE_USHORT(X) ((double) (X) * QuantumScale * USHRT_MAX + 0.5)
+#define SCALE_UINT(X) ((double) (X) * QuantumScale * UINT_MAX + 0.5)
+#define SCALE_NONE(X) (X)
 
-#define GRAY_LOOP(TYPE, MAX) \
+#define GRAY_LOOP(TYPE, CONVERT) \
 	{ \
 		TYPE *q = (TYPE *) q8; \
 \
 		for (x = 0; x < n; x++) \
-			q[x] = pixels[x].green / SCALE(MAX); \
+			q[x] = CONVERT(pixels[x].green); \
 	}
 
-#define GRAYA_LOOP(TYPE, MAX) \
+/* IM6 and GM stores transparency as opacity:
+ * 0 = opaque, QuantumRange = transparent.
+ * Convert to alpha by inverting in Quantum space.
+ */
+#define GRAYA_LOOP(TYPE, CONVERT) \
 	{ \
 		TYPE *q = (TYPE *) q8; \
 \
 		for (x = 0; x < n; x++) { \
-			q[0] = pixels[x].green / SCALE(MAX); \
-			q[1] = MAX - pixels[x].opacity / SCALE(MAX); \
+			q[0] = CONVERT(pixels[x].green); \
+			q[1] = CONVERT(QuantumRange - pixels[x].opacity); \
 \
 			q += 2; \
 		} \
 	}
 
-#define RGB_LOOP(TYPE, MAX) \
+#define RGB_LOOP(TYPE, CONVERT) \
 	{ \
 		TYPE *q = (TYPE *) q8; \
 \
 		for (x = 0; x < n; x++) { \
-			q[0] = pixels[x].red / SCALE(MAX); \
-			q[1] = pixels[x].green / SCALE(MAX); \
-			q[2] = pixels[x].blue / SCALE(MAX); \
+			q[0] = CONVERT(pixels[x].red); \
+			q[1] = CONVERT(pixels[x].green); \
+			q[2] = CONVERT(pixels[x].blue); \
 \
 			q += 3; \
 		} \
 	}
 
-#define RGBA_LOOP(TYPE, MAX) \
+#define RGBA_LOOP(TYPE, CONVERT) \
 	{ \
 		TYPE *q = (TYPE *) q8; \
 \
 		for (x = 0; x < n; x++) { \
-			q[0] = pixels[x].red / SCALE(MAX); \
-			q[1] = pixels[x].green / SCALE(MAX); \
-			q[2] = pixels[x].blue / SCALE(MAX); \
-			q[3] = MAX - pixels[x].opacity / SCALE(MAX); \
+			q[0] = CONVERT(pixels[x].red); \
+			q[1] = CONVERT(pixels[x].green); \
+			q[2] = CONVERT(pixels[x].blue); \
+			q[3] = CONVERT(QuantumRange - pixels[x].opacity); \
 \
 			q += 4; \
 		} \
@@ -690,16 +696,16 @@ unpack_pixels(VipsImage *im, VipsPel *q8, PixelPacket *pixels, int n)
 		 */
 		switch (im->BandFmt) {
 		case VIPS_FORMAT_UCHAR:
-			GRAY_LOOP(unsigned char, 255);
+			GRAY_LOOP(unsigned char, SCALE_UCHAR);
 			break;
 		case VIPS_FORMAT_USHORT:
-			GRAY_LOOP(unsigned short, 65535);
+			GRAY_LOOP(unsigned short, SCALE_USHORT);
 			break;
 		case VIPS_FORMAT_UINT:
-			GRAY_LOOP(unsigned int, 4294967295UL);
+			GRAY_LOOP(unsigned int, SCALE_UINT);
 			break;
 		case VIPS_FORMAT_DOUBLE:
-			GRAY_LOOP(double, QuantumRange);
+			GRAY_LOOP(double, SCALE_NONE);
 			break;
 
 		default:
@@ -712,16 +718,16 @@ unpack_pixels(VipsImage *im, VipsPel *q8, PixelPacket *pixels, int n)
 		 */
 		switch (im->BandFmt) {
 		case VIPS_FORMAT_UCHAR:
-			GRAYA_LOOP(unsigned char, 255);
+			GRAYA_LOOP(unsigned char, SCALE_UCHAR);
 			break;
 		case VIPS_FORMAT_USHORT:
-			GRAYA_LOOP(unsigned short, 65535);
+			GRAYA_LOOP(unsigned short, SCALE_USHORT);
 			break;
 		case VIPS_FORMAT_UINT:
-			GRAYA_LOOP(unsigned int, 4294967295UL);
+			GRAYA_LOOP(unsigned int, SCALE_UINT);
 			break;
 		case VIPS_FORMAT_DOUBLE:
-			GRAYA_LOOP(double, QuantumRange);
+			GRAYA_LOOP(double, SCALE_NONE);
 			break;
 
 		default:
@@ -734,16 +740,16 @@ unpack_pixels(VipsImage *im, VipsPel *q8, PixelPacket *pixels, int n)
 		 */
 		switch (im->BandFmt) {
 		case VIPS_FORMAT_UCHAR:
-			RGB_LOOP(unsigned char, 255);
+			RGB_LOOP(unsigned char, SCALE_UCHAR);
 			break;
 		case VIPS_FORMAT_USHORT:
-			RGB_LOOP(unsigned short, 65535);
+			RGB_LOOP(unsigned short, SCALE_USHORT);
 			break;
 		case VIPS_FORMAT_UINT:
-			RGB_LOOP(unsigned int, 4294967295UL);
+			RGB_LOOP(unsigned int, SCALE_UINT);
 			break;
 		case VIPS_FORMAT_DOUBLE:
-			RGB_LOOP(double, QuantumRange);
+			RGB_LOOP(double, SCALE_NONE);
 			break;
 
 		default:
@@ -756,16 +762,16 @@ unpack_pixels(VipsImage *im, VipsPel *q8, PixelPacket *pixels, int n)
 		 */
 		switch (im->BandFmt) {
 		case VIPS_FORMAT_UCHAR:
-			RGBA_LOOP(unsigned char, 255);
+			RGBA_LOOP(unsigned char, SCALE_UCHAR);
 			break;
 		case VIPS_FORMAT_USHORT:
-			RGBA_LOOP(unsigned short, 65535);
+			RGBA_LOOP(unsigned short, SCALE_USHORT);
 			break;
 		case VIPS_FORMAT_UINT:
-			RGBA_LOOP(unsigned int, 4294967295UL);
+			RGBA_LOOP(unsigned int, SCALE_UINT);
 			break;
 		case VIPS_FORMAT_DOUBLE:
-			RGBA_LOOP(double, QuantumRange);
+			RGBA_LOOP(double, SCALE_NONE);
 			break;
 
 		default:
@@ -871,7 +877,8 @@ vips_foreign_load_magick_load(VipsForeignLoadMagick *magick)
 	printf("vips_foreign_load_magick_load: %p\n", magick);
 #endif /*DEBUG*/
 
-	if (vips_foreign_load_magick_parse(magick, magick->image, load->out))
+	if (vips_foreign_load_magick_parse(magick, magick->image, load->out) ||
+		vips_image_pipelinev(load->out, VIPS_DEMAND_STYLE_SMALLTILE, NULL))
 		return -1;
 
 	/* Record frame pointers.
@@ -1071,6 +1078,113 @@ vips_foreign_load_magick_buffer_class_init(
 
 static void
 vips_foreign_load_magick_buffer_init(VipsForeignLoadMagickBuffer *buffer)
+{
+}
+
+typedef struct _VipsForeignLoadMagickSource {
+	VipsForeignLoadMagick parent_object;
+
+	VipsSource *source;
+
+} VipsForeignLoadMagickSource;
+
+typedef VipsForeignLoadMagickClass VipsForeignLoadMagickSourceClass;
+
+G_DEFINE_TYPE(VipsForeignLoadMagickSource, vips_foreign_load_magick_source,
+	vips_foreign_load_magick_get_type());
+
+static gboolean
+vips_foreign_load_magick_source_is_a_source(VipsSource *source)
+{
+	const unsigned char *p;
+
+	// just use the first 100 bytes, we don't want to force too much into
+	// memory
+	return (p = vips_source_sniff(source, 100)) &&
+		magick_ismagick(p, 100);
+}
+
+/* Unfortunately, libMagick does not support header-only reads very well. See
+ *
+ * http://www.imagemagick.org/discourse-server/viewtopic.php?f=1&t=20017
+ *
+ * Test especially with BMP, GIF, TGA. So we are forced to read the entire
+ * image in the @header() method.
+ */
+static int
+vips_foreign_load_magick_source_header(VipsForeignLoad *load)
+{
+	VipsForeignLoadMagick *magick = (VipsForeignLoadMagick *) load;
+	VipsForeignLoadMagickSource *magick_source =
+		(VipsForeignLoadMagickSource *) load;
+	VipsObjectClass *class = VIPS_OBJECT_GET_CLASS(magick);
+
+#ifdef DEBUG
+	printf("vips_foreign_load_magick_source_header: %p\n", load);
+#endif /*DEBUG*/
+
+	if (vips_source_is_file(magick_source->source)) {
+		const char *filename =
+			vips_connection_filename(VIPS_CONNECTION(magick_source->source));
+
+		g_strlcpy(magick->image_info->filename, filename, MaxPathExtent);
+		magick_sniff_file(magick->image_info, filename);
+		magick->image = ReadImage(magick->image_info, magick->exception);
+	}
+	else {
+		size_t length;
+		const void *data;
+
+		if (!(data = vips_source_map(magick_source->source, &length)))
+			return -1;
+		magick_sniff_bytes(magick->image_info, data, length);
+		magick->image = BlobToImage(magick->image_info,
+			data, length, magick->exception);
+	}
+
+	/* It would be great if we could PingImage and just read the header,
+	 * but sadly many IM coders do not support ping. The critical one for
+	 * us is DICOM. TGA also has issues.
+	 */
+	if (!magick->image) {
+		magick_vips_error(class->nickname, magick->exception);
+		vips_error(class->nickname, _("unable to read source"));
+		return -1;
+	}
+
+	if (vips_foreign_load_magick_load(magick))
+		return -1;
+
+	return 0;
+}
+
+static void
+vips_foreign_load_magick_source_class_init(
+	VipsForeignLoadMagickSourceClass *class)
+{
+	GObjectClass *gobject_class = G_OBJECT_CLASS(class);
+	VipsObjectClass *object_class = (VipsObjectClass *) class;
+	VipsForeignLoadClass *load_class = (VipsForeignLoadClass *) class;
+
+	gobject_class->set_property = vips_object_set_property;
+	gobject_class->get_property = vips_object_get_property;
+
+	object_class->nickname = "magickload_source";
+	object_class->description = _("load source with ImageMagick");
+
+	load_class->is_a_source = vips_foreign_load_magick_source_is_a_source;
+	load_class->header = vips_foreign_load_magick_source_header;
+
+	VIPS_ARG_OBJECT(class, "source", 1,
+		_("Source"),
+		_("Source to load from"),
+		VIPS_ARGUMENT_REQUIRED_INPUT,
+		G_STRUCT_OFFSET(VipsForeignLoadMagickSource, source),
+		VIPS_TYPE_SOURCE);
+}
+
+static void
+vips_foreign_load_magick_source_init(VipsForeignLoadMagickSource *source)
 {
 }
 
